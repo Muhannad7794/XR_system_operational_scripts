@@ -1,0 +1,681 @@
+# Distributed VP Pipeline Migration
+
+  
+## From Spout to NDI: Building the Wireless Jetson Edge Node
+
+  
+### Deployment, Streaming Pipeline, UE5 Integration, and Launch Protocol for the VP_AR Full System
+
+# 1. Overview and Architectural Change
+
+This guide documents the migration of the VP_AR full-system pipeline from the original single-machine Spout-based architecture (Windows-only, GPU-shared DirectX texture surface between the Python streamer, LiveLink sender, and Unreal Engine 5.4) into the distributed wireless architecture where the Jetson AGX Orin handles all ZED processing and streams the camera pose, skeletal tracking, and depth map to the ThinkStation over the local Wi-Fi network. The previous guide (Jetson AGX Orin Setup and Installation Guide) covered flashing JetPack 6.2.1 and installing CUDA 12.6 and ZED SDK 5.2 on the Jetson. This guide continues from that point and covers everything required to complete the distributed pipeline and reach a production-ready launch state.
+
+## 1.1 Why NDI Instead of Spout
+
+Spout is a Windows-only GPU-to-GPU texture-sharing protocol built on a shared DirectX surface. It has no cross-platform equivalent on Linux and cannot cross a network boundary. Because the Jetson runs Linux and the ThinkStation runs Windows, and because the two machines are now physically separated (the Jetson is mounted on the camera rig while the ThinkStation stays at the operator station), Spout cannot be used as the transport layer for the depth stream. NDI (Network Device Interface) is the industry-standard replacement:
+
+    • Cross-platform: works identically on Linux, Windows, and macOS.
+
+    • Network-based: designed specifically to transport video and image data over standard IP networks with sub-frame latency on a local subnet.
+
+    • Native Unreal Engine support: the free NDI IO plugin from NewTek receives NDI streams as Media Textures directly consumable by Composure.
+
+    • Zero infrastructure cost: no additional software licences required for the volumes used in this project.
+
+## 1.2 What Stays and What Changes
+
+The core computer vision components on the ZED side of the pipeline are unchanged. The ZED SDK 5.2 camera capture, BODY_38 skeletal tracking, 6-DoF SLAM camera pose, and depth measurement all execute the same code that ran on the ThinkStation in the original architecture. What changes is where they execute and how their output reaches Unreal Engine:
+
+    • Camera pose and skeleton data: now transmitted from the Jetson to the ThinkStation using the ZED LiveLink sender over UDP (multicast on the local subnet), consumed by the ZED LiveLink UE5 plugin.
+
+    • Depth map: now transmitted from the Jetson to the ThinkStation as an NDI video stream, consumed by the NDI IO plugin as a Media Texture, then bridged into a Render Target on the UE5 side and warped into Sony camera space by the existing ADepthReprojectionActor C++ actor with no code changes.
+
+    • Final composite output: now sent from UE5 as an NDI stream and consumed by OBS as the recording source, replacing the direct Spout-to-OBS path.
+
+## 1.3 Prerequisites
+
+This guide assumes the following have already been completed:
+
+    • The Jetson AGX Orin is flashed with JetPack 6.2.1 (L4T R36.4.3), CUDA 12.6 is installed and registered in the shell PATH, and ZED SDK 5.2 for L4T 36.4 is installed and verified. All of this is covered in the previous guide.
+
+    • SSH access from the ThinkStation to the Jetson is working over the local Wi-Fi network. Jetson IP in this project is 192.168.50.53; ThinkStation IP is 192.168.50.248.
+
+    • The ThinkStation has the base VP_AR UE5 project (Unreal Engine 5.4) with Composure enabled, Visual Studio 2022 installed, and the ZED LiveLink plugin already built and functional from the previous single-machine architecture.
+
+    • A ZED 2i camera and a Sony ZV-E10 II camera (fed through an AVerMedia capture card into the ThinkStation) are physically available.
+
+# 2. Building the ZED LiveLink Sender on the Jetson
+
+The ZED LiveLink sender is the C++ executable that reads the ZED SDK output (camera pose and BODY_38 skeleton) and broadcasts it as LiveLink UDP packets consumable by the Unreal Engine LiveLink plugin. On the ThinkStation this was previously distributed as a prebuilt Windows binary (ZED_livelink_mono.exe). On the Jetson it must be built from source because Stereolabs does not distribute prebuilt ARM64 Linux binaries for it.
+
+## 2.1 Installing Build Dependencies
+
+From the SSH session on the Jetson, install the C++ build toolchain and CMake:
+
+    sudo apt update
+sudo apt install -y cmake build-essential
+
+These are the only host-side build dependencies. All ZED-specific headers and libraries are already installed as part of the ZED SDK 5.2 installation from the previous guide.
+
+## 2.2 Cloning and Building the Sender
+
+1- Clone the ZED LiveLink repository into the home directory:
+
+    cd ~
+git clone https://github.com/stereolabs/zed-livelink.git
+
+2- Navigate to the mono sender source directory:
+
+    cd zed-livelink/senders/zed-livelink-mono/
+
+3- Configure the build with CMake in Release mode:
+
+    mkdir -p build
+cd build
+cmake -DCMAKE_BUILD_TYPE=Release ..
+
+Note: Release mode is important. A Debug build runs several times slower and includes symbol information that is not needed for a production camera rig. The -DCMAKE_BUILD_TYPE=Release flag matches the Release configuration used when the sender was previously built on Windows via Visual Studio.
+
+4- Compile in parallel using all available CPU cores:
+
+    make -j$(nproc)
+
+This takes 2-5 minutes on the AGX Orin. When it completes, the compiled binary is at:
+
+    ~/zed-livelink/senders/zed-livelink-mono/build/ZED_livelink_mono
+
+## 2.3 Verifying the Build
+
+5- Confirm the binary exists and is executable:
+
+    ls -la ~/zed-livelink/senders/zed-livelink-mono/build/ZED_livelink_mono
+
+The output should show the file with executable permissions (an "x" in the permission field).
+
+# 3. Setting Up the Streaming Environment on the Jetson
+
+## 3.1 Installing the NDI Python Binding
+
+The ZED depth stream is broadcast as an NDI video feed from a Python script. The ndi-python package wraps NewTek's NDI SDK for use from Python and supports both x86_64 and ARM64 Linux.
+1- Install ndi-python via pip:
+
+    pip3 install ndi-python
+
+## 3.2 Installing Xvfb (Virtual Framebuffer)
+
+The ZED_livelink_mono binary is linked against FreeGLUT and initialises a small OpenGL context at startup — even though it does not render any visible window. On a headless Jetson (no monitor connected, GUI disabled per the previous guide), this OpenGL initialisation would crash because no X server is running. Xvfb (X Virtual Framebuffer) creates a purely in-memory X display that satisfies FreeGLUT without requiring a physical monitor.
+2- Install xvfb:
+
+    sudo apt update && sudo apt install -y xvfb
+
+This is a one-time install. At launch, the ZED_livelink_mono binary will be wrapped in xvfb-run to provide the virtual display automatically. This is documented in Section 6.
+
+## 3.3 Creating the Launcher Directory
+
+All operational files (the Python streamer, the compiled LiveLink sender, the config JSON) are collected in one dedicated directory so the launch protocol is simple and reproducible.
+3- Create the launcher directory:
+
+    mkdir -p ~/VP_Sys_launcher
+cd ~/VP_Sys_launcher
+
+4- Copy the compiled LiveLink sender into the launcher directory:
+
+    cp ~/zed-livelink/senders/zed-livelink-mono/build/ZED_livelink_mono ~/VP_Sys_launcher/
+
+# 4. Deploying the Python Streamer and Configuration
+
+Two files must be transferred from the ThinkStation to the Jetson: the updated Python streaming script (which now uses NDI instead of Spout for depth output) and the LiveLink configuration JSON (which now specifies the ThinkStation as the multicast target IP instead of localhost).
+
+## 4.1 Transferring the Files via SCP
+
+SCP (Secure Copy) uses the same SSH authentication and network path already established between the two machines, so no additional configuration is required.
+1- On the ThinkStation, open PowerShell and navigate to the directory containing the two files (the Windows-side build of the ZED LiveLink sender, which contains both files in its Release output folder):
+
+    cd C:\Users\Vidar\Downloads\plugins\zed-livelink-4.2.0\zed-livelink-4.2.0\sender-mono\build\Release\
+
+2- Transfer the updated Python streamer:
+
+    scp zed_ndi_streamer.py muhannnad@192.168.50.53:/home/muhannnad/VP_Sys_launcher/
+
+Enter the Jetson's password when prompted.
+3- Transfer the LiveLink configuration JSON:
+
+    scp ZEDLiveLinkConfig.json muhannnad@192.168.50.53:/home/muhannnad/VP_Sys_launcher/
+
+4- From a separate SSH session (or the same one), verify both files are in place:
+
+    ssh muhannnad@192.168.50.53
+cd ~/VP_Sys_launcher/
+ls
+
+Expected output:
+
+    ZEDLiveLinkConfig.json  ZED_livelink_mono  zed_ndi_streamer.py
+
+## 4.2 What zed_ndi_streamer.py Does
+
+The Python streamer performs three functions in a single event loop running at 30 FPS:
+
+    • Opens the ZED 2i via ZED SDK at HD1080 resolution, 30 FPS, NEURAL depth mode, with coordinate units explicitly set to METER (the ZED SDK default is MILLIMETER, which would break normalisation against the 0.5–6.0 m depth range used by the UE5 material).
+
+    • Enables the ZED SDK network streaming feature on port 30000 with H265 codec. This allows the local ZED_livelink_mono process on the Jetson to consume the ZED data stream as if the camera were plugged in directly, even though zed_ndi_streamer.py has already opened the physical USB camera. Both processes share the same camera feed via the SDK's built-in loopback.
+
+    • Publishes the depth map as an NDI video stream named "ZED_Depth_Stream". Each frame is normalised from float32 metres in the range [DEPTH_MIN_M, DEPTH_MAX_M] to uint8 [0, 255] in the R channel of a BGRA image (the R channel is what the UE5 depth material samples). Invalid pixels (NaN from the ZED's stereo matcher) are mapped to white (far) so CG elements composite through them instead of being blocked.
+
+Important: The depth range constants DEPTH_MIN_M = 0.5 and DEPTH_MAX_M = 6.0 in zed_ndi_streamer.py must exactly match the DepthMin_Metres and DepthMax_Metres properties on the ADepthReprojectionActor in the UE5 level. If they diverge, the reprojected depth will be scaled incorrectly and the compositing occlusion will fail.
+
+## 4.3 What ZEDLiveLinkConfig.json Contains
+
+The configuration file that drives the ZED_livelink_mono sender. Key fields relevant to the distributed architecture:
+
+    • StreamingParameters.connection_type = "MULTICAST" — announces LiveLink packets on the local subnet so the ThinkStation LiveLink client picks them up automatically without a hardcoded receiver IP on the sender side.
+
+    • StreamingParameters.ip = "192.168.50.248" — the ThinkStation IP, kept here for reference and for fallback in case multicast is blocked.
+
+    • StreamingParameters.port = 2000 — the LiveLink UDP port the ThinkStation LiveLink plugin listens on.
+
+    • InitParameters.input = "STREAM" and input_path = "127.0.0.1" — tells the sender to consume the camera feed from the ZED SDK network stream on localhost (published by zed_ndi_streamer.py), not from the USB camera directly.
+
+    • InitParameters.depth_mode = "NEURAL" — matches the depth mode used by the Python streamer for consistency.
+
+    • BodyTrackingParameters.body_format = "BODY_38" — the 38-joint skeleton format required by the project's LMA descriptor calculations.
+
+    • PositionalTrackingParameters.set_as_static = false — the camera is on a mobile rig and must actively update its 6-DoF pose.
+
+# 5. Installing the NDI Plugins in Unreal Engine 5.4
+
+Unreal Engine 5.4 does not ship with NDI support out of the box. The free NDI IO plugin from NewTek (Vizrt) provides both NDI Receiver components (for pulling in the Jetson's depth stream and the Sony camera RGB feed) and NDI Sender components (for pushing the final composited output to OBS).
+
+## 5.1 Downloading the Plugin
+
+1- Download the NDI IO plugin for UE 5.4 from the NewTek/Vizrt developer portal:
+https://ndi.video/for-developers/ndi-sdk/
+Registration is free. The plugin is distributed as a ZIP containing a folder called "NDIIO".
+
+## 5.2 Installing into the Project
+
+2- Close the UE5 editor and Visual Studio if either is open.
+3- Extract the ZIP. Copy the NDIIO folder into the project's Plugins directory:
+
+    &lt;project_root&gt;\Plugins\NDIIO
+
+Create the Plugins folder if it does not already exist.
+4- Right-click the .uproject file at the project root and select Generate Visual Studio project files. This regenerates the .sln file with the new plugin included.
+5- Open the .sln in Visual Studio 2022. Right-click the project name and select Build Solution. Build in the Development Editor configuration.
+6- Once the build completes without errors, open the .uproject file to launch the UE5 editor.
+7- Verify the plugin is enabled: Edit → Plugins → search for "NDI". Both NDI IO and any listed subcomponents should show a green check mark under Enabled. If not, tick the checkbox and restart the editor when prompted.
+
+# 6. UE5 NDI Receiver Setup for Depth and RGB
+
+This section builds two NDI receivers in the UE5 project: one for the ZED depth stream from the Jetson (used by the compositing pipeline for AR occlusion) and one for the Sony RGB feed from the AVerMedia capture card (used as the base plate for Composure).
+
+## 6.1 Creating the NDI Media Sources
+
+1- In the UE5 Content Browser, create a folder called NDI to keep all NDI assets organised.
+2- Right-click in the NDI folder → Media → NDI Media Source. Name it NDI_Source_ZED_Depth.
+3- Double-click the new NDI Media Source. In the Details panel, set:
+
+    • Source Name: the exact name published by zed_ndi_streamer.py — this is "ZED_Depth_Stream" (defined by the ndi_name field in the Python script's SendCreate descriptor).
+
+    • Bandwidth: Highest
+
+4- Save. Repeat Steps 2–3 for the Sony feed: create NDI_Source_Sony_RGB with the appropriate source name matching whatever the OBS-side or capture-card-side NDI sender is publishing.
+
+## 6.2 Creating the NDI Media Textures
+
+NDI Media Sources produce raw frame data. To be usable as textures in materials, they must be bound to NDI Media Texture assets.
+5- Right-click in the NDI folder → Media → NDI Media Texture 2D. Name it T_NDI_ZED_Depth.
+6- Double-click T_NDI_ZED_Depth. In the Details panel, set the Media Source to NDI_Source_ZED_Depth. Save.
+7- Repeat for T_NDI_Sony_RGB, binding it to NDI_Source_Sony_RGB.
+
+## 6.3 Creating the NDI Receiver Actor Blueprint
+
+NDI Media Sources are passive assets. They only begin receiving frames when an actor in the level explicitly calls Start Receiver on them. This is the same architectural pattern used by the tutorial referenced during pipeline development.
+8- In the Content Browser, right-click → Blueprint Class → Actor. Name it BP_NDI_Receivers.
+9- Open BP_NDI_Receivers. In the Components panel, click Add and add two NDI Media Receiver Component instances. Name them Receiver_Depth and Receiver_RGB.
+10- For each receiver component, in its Details panel, assign the corresponding NDI Media Source (NDI_Source_ZED_Depth on Receiver_Depth, NDI_Source_Sony_RGB on Receiver_RGB) and the corresponding Video Texture (T_NDI_ZED_Depth and T_NDI_Sony_RGB respectively).
+11- In the Event Graph, wire Event BeginPlay to Start Receiver on Receiver_Depth, then to Start Receiver on Receiver_RGB. This forces both streams to begin at level start.
+12- Drag BP_NDI_Receivers into the level. Save the level.
+
+Note: At this point, hitting Play should populate both T_NDI_ZED_Depth and T_NDI_Sony_RGB with live pixels. You can verify by double-clicking each texture asset during Play mode — a live preview should be visible.
+
+## 6.4 The Render Target Bridge (Critical)
+
+The existing ADepthReprojectionActor from the previous Spout-based architecture strictly requires a UTextureRenderTarget2D as its raw depth input (RT_ZED_Input). It cannot consume an NDI Media Texture directly. This is a fundamental data type mismatch: in the old Spout pipeline, the OWL Spout Receiver plugin wrote its video feed directly into a Render Target; the NDI IO plugin writes only into Media Textures.
+The fix is a small blueprint bridge: a transfer material that reads the NDI Media Texture and writes it to a Render Target every frame. This is the only architectural change required in Unreal Engine — the C++ code of ADepthReprojectionActor does not need any modification.
+
+### 6.4.1 Creating the Raw Depth Render Target
+
+13- Content Browser → right-click → Materials & Textures → Render Target. Name it RT_ZED_Depth. This will hold the raw depth frame from the NDI stream.
+14- Double-click RT_ZED_Depth. Set Size X = 1920, Size Y = 1080 to match the ZED HD1080 output. Render Target Format = RTF_RGBA8. Save.
+
+### 6.4.2 Creating the Transfer Material
+
+15- Right-click → Material. Name it M_NDI_to_RT.
+16- Open M_NDI_to_RT. In the Details panel, change Shading Model from Default Lit to Unlit. This bypasses all lighting calculations — the material is a pure pixel copy.
+17- Drag T_NDI_ZED_Depth from the Content Browser into the material graph.
+18- Plug the RGB output pin of T_NDI_ZED_Depth directly into the Emissive Color input of the material output node. Apply and save.
+
+### 6.4.3 Adding the Blueprint Bridge
+
+19- Open BP_NDI_Receivers. In the Event Graph, add an Event Tick node.
+20- Drag off the execution pin of Event Tick and add a Draw Material to Render Target node.
+
+    • Texture Render Target: RT_ZED_Depth
+
+    • Material: M_NDI_to_RT
+
+21- Compile and save the blueprint.
+
+### 6.4.4 Wiring Into ADepthReprojectionActor
+
+22- In the level, select the ADepthReprojectionActor instance. In its Details panel under Depth Reprojection | Targets, assign:
+
+    • RT_ZED_Input: RT_ZED_Depth (the render target the NDI blueprint is writing to)
+
+    • RT_ZED_Reprojected: the same output render target used by the previous architecture (RT_ZED_Reprojected) — this is what the compositing material samples for AR occlusion
+
+    • ReprojectionMaterial: M_ZED_DepthReproject (unchanged from the previous architecture)
+
+23- Verify the material parameter names in M_ZED_DepthReproject match what the C++ actor sets. Specifically, the 2D Texture Parameter node in the material must be named exactly ZEDDepthTex. This is the name the C++ actor uses in its SetTextureParameterValue call. If the name does not match, the reprojection will silently do nothing.
+
+### 6.4.5 Enforcing Tick Order
+
+Because both the blueprint bridge (which fills the raw depth render target) and the C++ ADepthReprojectionActor (which reads it and produces the reprojected output) run on Event Tick, tick order matters. If the C++ actor ticks before the blueprint, it processes stale pixels — introducing a one-frame latency. The fix is to declare the tick dependency explicitly.
+24- Select ADepthReprojectionActor in the level. In the Details panel, search for Tick Prerequisites.
+25- Add an element to the array and select BP_NDI_Receivers from the dropdown. This forces UE5 to always run the NDI blueprint tick before the C++ actor tick, guaranteeing zero-frame-delay depth propagation.
+
+## 6.5 Verifying the Full Depth Chain
+
+With everything wired, hit Play. Verify each link in the chain:
+
+    • T_NDI_ZED_Depth (NDI Media Texture) — should show live depth frames.
+
+    • RT_ZED_Depth (Render Target) — should show the same live depth frames, confirming the blueprint bridge is running.
+
+    • RT_ZED_Reprojected (Render Target) — should show a depth image with visible parallax shift relative to RT_ZED_Depth, confirming the C++ actor is executing the HLSL reprojection.
+
+    • The Composure output — should show the CG scene with correct AR occlusion behind physical foreground objects.
+
+If any link in the chain is blank, the failure isolates to that specific step. Common causes: NDI source name mismatch (Section 6.1), material parameter name mismatch (Section 6.4.4), missing tick dependency (Section 6.4.5).
+
+# 7. Sending the Composure Output to OBS via NDI
+
+The final composited frame from Composure lives inside Unreal Engine as a Render Target (RT_Composure_Output). To reach OBS for recording, it needs to be published as an NDI stream. The setup mirrors the receiver setup but in reverse.
+
+## 7.1 Creating the NDI Sender Asset
+
+1- In the Content Browser NDI folder, right-click → Media → NDI Media Sender. Name it NDI_Sender_Composure_Output.
+2- Double-click the sender. In the Details panel, set:
+
+    • Source Name: UE5_Composure_Output (this is the name OBS will see in the network scan)
+
+    • Render Target: RT_Composure_Output (the final Composure output render target)
+
+    • Frame Rate: 30 FPS (matching the ZED and Sony source frame rates for temporal consistency)
+
+## 7.2 Triggering the Sender at Play
+
+Like the receiver, the NDI Sender is a passive asset until a blueprint tells it to start broadcasting.
+3- Open BP_NDI_Receivers (or create a dedicated BP_NDI_Sender if preferred — both work equivalently).
+4- In Components, click Add and select NDI Sender Component.
+5- In the Details panel of the new component, assign the NDI Sender asset to NDI_Sender_Composure_Output.
+6- In the Event Graph, extend the Event BeginPlay chain (right after the two Start Receiver calls from Section 6.3):
+
+    • Drag a reference to the NDI Sender Component into the graph.
+
+    • Drag off its pin, add Change Source Settings. In the Source Settings struct, set the Source Name to "UE5_Composure_Output".
+
+    • Drag off the execution pin, add Start Sender.
+
+7- Compile and save. Hit Play — the composure output now broadcasts on the local network as "UE5_Composure_Output".
+
+## 7.3 Catching the Stream in OBS
+
+The obs-ndi plugin must be installed in OBS. If it is not: download from https://github.com/DistroAV/DistroAV (the current fork of the original obs-ndi project, formerly maintained by Palakis).
+8- In OBS, in the target scene, click the + button under the Sources dock → NDI Source.
+9- Name the source Unreal_Composure_Feed. Click OK.
+10- In the NDI Source properties window, click the Source Name dropdown. It should list all discoverable NDI streams on the local network. Select the entry showing the ThinkStation hostname followed by UE5_Composure_Output.
+11- Configure the following for optimal quality and stability:
+
+    • Bandwidth: Highest — preserves depth sharpness and colour fidelity.
+
+    • Sync: Network — allows OBS to buffer and time-align against the Sony camera feed. Use Source Timing only if micro-stutter appears between streams; Network Sync is the more conservative default.
+
+    • Latency: Low (experimental) if real-time monitoring is required on set. Otherwise leave at Normal.
+
+12- Click OK. The final composite appears in the OBS canvas. The wireless tracking, depth reprojection, compositing, and recording loop is complete.
+
+# 8. Operational Launch Protocol
+
+This is the standard operating procedure for bringing the full distributed VP pipeline online at the start of a session. It combines the Jetson-side tracking launch with the ThinkStation-side rendering and recording setup. Execute each phase in order.
+
+## 8.1 Phase 1: Hardware and Connection
+
+### 8.1.1 Physical Pre-Flight Check
+
+Ensure the Jetson Orin is powered via its primary heavy-duty DC barrel-jack supply. Do not use USB-C power delivery — the AGX Orin's USB-C port does not deliver enough sustained current for the module under full ZED + CUDA + skeleton tracking load. Also ensure the Jetson has no HDMI monitor connected — freeing the display output releases VRAM otherwise reserved for the framebuffer.
+
+### 8.1.2 Establish SSH Tunnel
+
+From the ThinkStation, open PowerShell and initiate the SSH connection:
+
+    ssh muhannnad@192.168.50.53
+
+Enter the Jetson password when prompted.
+
+### 8.1.3 Maximise Fan and Thermal Profile
+
+Assuming the Jetson is already in MAXN power mode from prior configuration, spin up the fans preemptively to prevent thermal throttling once the GPU load initialises:
+
+    sudo jetson_clocks
+
+## 8.2 Phase 2: Terminal Multiplexing (Tmux Workspace)
+
+Tmux provides persistent, splittable terminal sessions that continue running on the Jetson even if the ThinkStation SSH session drops. This is essential for a headless embedded system — a dropped SSH connection during a shoot must not kill the tracking processes.
+
+### 8.2.1 Navigate to the Launcher Directory
+
+    cd ~/VP_Sys_launcher/
+
+### 8.2.2 Initialise the Persistent Session
+
+    tmux new -s zed_rig
+
+## 8.3 Phase 3: Launching the Tracking Pipeline
+
+### 8.3.1 Ignite the Python Streamer
+
+In the initial tmux pane, launch the Python streamer. This script opens the ZED 2i, publishes the ZED SDK loopback stream on port 30000 for the C++ tracker to consume, and broadcasts the depth map as NDI:
+
+    export NDI_DISCOVERY_SERVER="192.168.50.248"
+python3 zed_ndi_streamer.py
+
+Wait approximately 5 seconds. The terminal will display:
+
+    [NDI ACTIVE]  Depth Texture broadcasting as 'ZED_Depth_Stream'
+
+Note: The export NDI_DISCOVERY_SERVER line is only needed if the NDI Discovery Server is running on the ThinkStation (Section 9.1). If Discovery Server is not in use, omit that line — NDI will fall back to mDNS multicast discovery.
+
+### 8.3.2 Split the Terminal
+
+Split the current tmux pane horizontally to run the LiveLink tracker in parallel:
+Press Ctrl + B, release both keys, then press " (Shift + apostrophe).
+
+### 8.3.3 Ignite the C++ LiveLink Tracker
+
+In the new bottom pane, launch the compiled ZED LiveLink sender. Because the Jetson is running headless, the executable must be wrapped in xvfb-run to provide a virtual OpenGL display and prevent FreeGLUT initialisation crashes:
+
+    xvfb-run ./ZED_livelink_mono
+
+On first launch, the tracker performs a one-time optimisation of the BODY_38 skeleton model for the Jetson's Tegra Orin architecture. This displays a percentage progress indicator and takes several minutes. Once it reaches 100%, skeletal data begins streaming to the ThinkStation via LiveLink UDP.
+
+## 8.4 Phase 4: ThinkStation Side
+
+    • Open the Unreal Engine 5.4 VP_AR project.
+
+    • In the Live Link window (Window → Virtual Production → Live Link), verify the Stereolabs Source is connected and shows the incoming skeleton and camera pose. If it does not appear automatically, click Source → Stereolabs Source.
+
+    • Hit Play. The NDI receivers in BP_NDI_Receivers activate; RT_ZED_Depth begins populating; the ADepthReprojectionActor produces RT_ZED_Reprojected; Composure assembles the final output; the NDI sender broadcasts UE5_Composure_Output.
+
+    • Open OBS. The NDI Source configured in Section 7.3 should show the live composite. Start recording.
+
+## 8.5 Phase 5: Safe Session Management
+
+### 8.5.1 Detaching (Leave It Running)
+
+To close the ThinkStation PowerShell window while leaving all Jetson processes running (for example, to move to a different workstation without interrupting a shoot):
+Inside the tmux session: press Ctrl + B, release both keys, then press d.
+To reconnect from any SSH session later:
+
+    tmux attach -t zed_rig
+
+### 8.5.2 Complete Shutdown
+
+When finished for the day, do NOT simply pull the Jetson's power. Follow this shutdown sequence:
+1- In each tmux pane, press Ctrl + C to stop the running process cleanly.
+2- Kill the tmux session:
+
+    tmux kill-session -t zed_rig
+
+3- Send the shutdown command:
+
+    sudo shutdown now
+
+4- Wait 10 seconds for the Jetson to complete its shutdown sequence, then disconnect DC power.
+
+# 9. Performance Optimisation
+
+The following configurations were applied after the initial pipeline was operational to eliminate micro-stutter, reduce network overhead, and lock in stable frame delivery under sustained load. Each is optional individually but recommended as a set for a production-ready deployment.
+
+## 9.1 NDI Discovery Server (Network Optimisation)
+
+By default, NDI uses mDNS multicast to broadcast stream availability across the local network. In a Wi-Fi environment with many devices, multicast packets are frequently dropped or delayed, causing streams to occasionally hesitate before appearing in receivers. The NDI Discovery Server replaces this multicast broadcast with a single point-to-point registry on a fixed IP, eliminating the multicast overhead.
+
+### 9.1.1 Launching the Discovery Server on the ThinkStation
+
+1- Windows Start menu → NDI Tools folder → click Discovery Server.
+2- In NDI Tools v6, the Discovery Server opens as a background service with a GUI showing the registered streams and clients. Leave the app running.
+
+### 9.1.2 Pointing Windows to the Server
+
+3- Open NDI Access Manager → Advanced tab.
+4- Under Network Mapping, check Use Discovery Servers.
+5- In the IP Addresses field, enter the ThinkStation's local IP: 192.168.50.248. Click Apply.
+
+### 9.1.3 Pointing the Jetson to the Server
+
+The Jetson does not have a persistent settings file for this — it reads the discovery server address from an environment variable each time an NDI process starts. The variable must be set in every fresh SSH session before launching the streamer:
+
+    export NDI_DISCOVERY_SERVER="192.168.50.248"
+
+This is why the launch protocol in Section 8.3.1 includes this export as the line immediately before python3 zed_ndi_streamer.py. It should be added to any launch automation script (Appendix A).
+
+## 9.2 OBS Hardware Encoding (NVENC)
+
+By default, OBS may use x264 software encoding, which consumes CPU threads that should be reserved for Unreal Engine's Composure processing and LiveLink data ingestion. Forcing OBS to use the RTX 4000 Ada's dedicated NVENC hardware encoder frees the CPU entirely.
+1- In OBS, bottom-right Controls dock → Settings.
+2- Select Output from the left-hand menu.
+3- Set Output Mode at the top to Advanced.
+4- Under both the Streaming and Recording tabs, set Video Encoder to NVIDIA NVENC H.264 (or HEVC if the downstream workflow supports it).
+Note: The Output Mode setting is under OBS main Settings, not under the individual Source properties. Right-clicking or double-clicking a source in the Scene panel opens Source Properties, which is a different dialog and does not contain the encoder settings.
+
+## 9.3 NVIDIA 3D Settings (ThinkStation)
+
+Threaded Optimization in the NVIDIA Control Panel attempts to multi-thread OpenGL/DirectX calls. In a VP environment where Unreal Engine, NDI background threads, and OBS are all competing for GPU cycles, aggressive multi-threading can cause micro-stutters or engine instability. Keeping it disabled provides more predictable frame pacing.
+1- Open NVIDIA Control Panel → Manage 3D settings → Global Settings.
+2- Find Threaded Optimization and set to Off. Click Apply.
+
+## 9.4 Disable Hardware-Accelerated GPU Scheduling (HAGS)
+
+HAGS attempts to let the GPU manage its own VRAM scheduling dynamically. This is intended to improve consumer gaming frame rates but frequently causes pipeline bottlenecks in professional workflows where multiple applications pass shared texture memory back and forth (Unreal Engine, OBS, NDI background threads).
+1- Windows Settings → System → Display → Graphics settings.
+2- Toggle Hardware-accelerated GPU scheduling to Off.
+3- Restart the ThinkStation for the setting to take effect.
+
+## 9.5 Lock the Unreal Engine Tick Rate
+
+Left uncapped, UE5 will render as fast as the GPU allows — often 90+ FPS. Because the ZED tracking, skeleton, and depth are strictly governed at 30 Hz, rendering faster than the source data cadence wastes GPU cycles that OBS needs for its own encoding thread and starves the network encoding pipeline of resources.
+1- In the UE5 editor, press the tilde key (~) to open the command console.
+2- Type:
+
+    t.MaxFPS 30
+
+3- Press Enter. The engine now synchronises to 30 FPS, matching the physical sensor pipeline.
+To make this setting persistent across editor launches, add the line to the project's DefaultEngine.ini under the [/Script/Engine.Engine] section.
+
+## 9.6 Jumbo Frames — Not Applicable on Wi-Fi
+
+Enabling Jumbo Frames (MTU 9000) on the network adapter would reduce packet fragmentation overhead for the depth stream. However, this is only supported on wired Gigabit or 10G Ethernet adapters. The current deployment uses an MSI AX1800 Wi-Fi USB adapter on the ThinkStation, and wireless protocols strictly enforce the standard 1500-byte MTU because a dropped 9000-byte packet would cripple wireless retransmission. This optimisation is therefore skipped in the current configuration. If a wired Ethernet link is added between the Jetson and ThinkStation in the future, Jumbo Frames should be re-evaluated.
+
+# 10. Troubleshooting
+
+## 10.1 NDI Streams Do Not Appear in OBS or UE5
+
+Symptoms: NDI Source dropdown in OBS or NDI Media Source dropdown in UE5 shows no available streams even though the Jetson streamer is running.
+Common causes and fixes:
+
+    • Both machines not on the same subnet. NDI discovery is subnet-local by default. Verify with ipconfig (Windows) and hostname -I (Jetson) that both IPs are in the 192.168.50.X range.
+
+    • Firewall blocking NDI ports. NDI uses TCP port 5960 for discovery and dynamic ports for streams. Ensure Windows Defender Firewall allows OBS, Unreal Engine, and the NDI Access Manager on Private networks.
+
+    • Wi-Fi router has multicast blocking or "AP isolation" enabled. Some consumer routers isolate wireless clients from each other for security. Disable AP isolation in the router's admin panel, or switch to the NDI Discovery Server approach (Section 9.1) which bypasses multicast entirely.
+
+## 10.2 Depth Render Target is Blank in UE5
+
+Symptoms: T_NDI_ZED_Depth shows live pixels when double-clicked during Play, but RT_ZED_Depth remains black, and RT_ZED_Reprojected is also black.
+Cause: the blueprint bridge (Section 6.4.3) is missing or its Event Tick is not firing. Fix:
+
+    • Verify BP_NDI_Receivers is placed in the level (not just present as an asset in the Content Browser).
+
+    • Verify the Event Tick node is wired to Draw Material to Render Target inside BP_NDI_Receivers.
+
+    • Verify the Draw Material to Render Target node has RT_ZED_Depth in its Texture Render Target slot and M_NDI_to_RT in its Material slot.
+
+    • Verify M_NDI_to_RT has Shading Model = Unlit and connects T_NDI_ZED_Depth's RGB pin to Emissive Color.
+
+## 10.3 Reprojected Depth is Blank Even Though Raw Depth Works
+
+Symptoms: RT_ZED_Depth shows live depth pixels, but RT_ZED_Reprojected remains black.
+Cause: parameter name mismatch between the C++ actor and the material. Fix:
+
+    • Check the 2D Texture Parameter node in M_ZED_DepthReproject — its name must be exactly ZEDDepthTex. The C++ actor calls SetTextureParameterValue(FName("ZEDDepthTex"), RT_ZED_Input) — if the parameter name differs by even a single character (case matters), the binding fails silently.
+
+    • Check the Details panel of the ADepthReprojectionActor instance in the level — all three fields (RT_ZED_Input, RT_ZED_Reprojected, ReprojectionMaterial) must be populated. The C++ BeginPlay logs an error to the Output Log if any of them are null.
+
+## 10.4 One-Frame Latency in the Reprojected Output
+
+Symptoms: the reprojection works but appears one frame behind the raw NDI feed, producing visible ghosting on fast-moving foreground objects.
+Cause: tick order is not enforced. The C++ actor is running before the blueprint bridge, sampling the previous frame's render target contents.
+Fix: Add BP_NDI_Receivers as a Tick Prerequisite on the ADepthReprojectionActor as described in Section 6.4.5.
+
+## 10.5 ZED_livelink_mono Crashes with FreeGLUT Error
+
+Symptoms: running ./ZED_livelink_mono directly produces an error mentioning FreeGLUT, GLUT, or DISPLAY not found.
+Cause: the Jetson is running headless (no monitor, no X server), and the binary tries to initialise an OpenGL context.
+Fix: always launch via xvfb-run:
+
+    xvfb-run ./ZED_livelink_mono
+
+If xvfb-run is not installed:
+
+    sudo apt install -y xvfb
+
+## 10.6 Depth Values Appear Wrong in Composure
+
+Symptoms: the reprojection runs, but AR occlusion is inverted (CG objects appear in front of physical objects that should occlude them) or wildly off in distance.
+Cause: depth range constants have drifted out of sync between the streamer and the UE5 actor.
+Fix: verify that DEPTH_MIN_M and DEPTH_MAX_M in zed_ndi_streamer.py exactly match DepthMin_Metres and DepthMax_Metres on the ADepthReprojectionActor. Both values are used in the normalisation math and must agree to within floating-point precision.
+
+# Appendix A: Future Automation
+
+Two enhancements to further streamline the launch protocol were identified during operational refinement but are not yet implemented in the current pipeline. They are recorded here for future work.
+
+## A.1 One-Click Launch Script
+
+The current launch protocol requires manually opening PowerShell, SSHing to the Jetson, navigating to VP_Sys_launcher, starting tmux, launching the Python streamer, splitting the pane, and launching the C++ tracker. All of this can be collapsed into a single PowerShell script on the ThinkStation.
+Prerequisites for the script approach:
+
+    • Passwordless SSH via RSA key pair. Generate a key pair on the ThinkStation with ssh-keygen -t ed25519, copy the public key to the Jetson with ssh-copy-id muhannnad@192.168.50.53. After this, SSH connections do not prompt for a password, which is required for scripted execution.
+
+    • The Windows OpenSSH client (built into Windows 10/11) supports piping commands through SSH, allowing a PowerShell script to inject a full tmux command sequence into the Jetson in a single invocation.
+
+Sketch of the script logic:
+
+    • Silently launch OBS in the background.
+
+    • SSH into the Jetson and pipe a chained shell command that creates the tmux session, sets NDI_DISCOVERY_SERVER, splits the pane, and launches both processes.
+
+    • Detach from the tmux session and close the SSH invocation.
+
+    • Launch the UE5 project via its .uproject shortcut.
+
+The result is that double-clicking a desktop shortcut spins up the entire wireless tracking network.
+
+## A.2 Jetson Containerisation via Docker
+
+The Jetson's software stack (ZED SDK, Python streamer, compiled LiveLink tracker, NDI libraries) is currently installed directly onto the Jetson's host OS. This means that reflashing the Jetson (or deploying a second identical rig) requires manually re-executing the full installation sequence from the previous guide plus the deployment steps in this guide — approximately 3–4 hours of setup time per rig.
+Stereolabs publishes official Docker images for L4T (Linux for Tegra) at https://hub.docker.com/r/stereolabs/zed. By writing a Dockerfile that layers the Python streamer, the compiled ZED_livelink_mono, and the NDI Python binding on top of the official ZED SDK image for JetPack 6.2, the entire runtime becomes a single immutable artifact.
+Benefits:
+
+    • Reflashing the Jetson requires only re-running one docker pull command instead of the full software install.
+
+    • Deploying a second rig with identical software is a matter of copying the container image.
+
+    • Rollback to a previous known-good configuration is trivial (pull an older image tag).
+
+    • Version pinning of ZED SDK, CUDA, and Python dependencies is automatic and reproducible.
+
+This is a significant future enhancement but is not required for the current single-rig deployment to function.
+
+# Appendix B: File and Component Reference
+
+## B.1 Files Deployed on the Jetson
+
+Path: /home/muhannnad/VP_Sys_launcher/
+
+    • zed_ndi_streamer.py — Python script that opens the ZED 2i, enables the SDK loopback stream on localhost:30000 for the LiveLink tracker to consume, and publishes the depth map as an NDI video stream named "ZED_Depth_Stream".
+
+    • ZED_livelink_mono — compiled from source (Section 2). Reads the ZED SDK loopback stream and broadcasts BODY_38 skeleton and 6-DoF camera pose as LiveLink UDP packets to the ThinkStation.
+
+    • ZEDLiveLinkConfig.json — configuration file consumed by ZED_livelink_mono at startup. Specifies multicast target IP, port, tracking mode, body format, and depth mode.
+
+## B.2 Assets Deployed in the UE5 Project
+
+Content Browser path: /Content/NDI/
+
+    • NDI_Source_ZED_Depth — NDI Media Source, bound to "ZED_Depth_Stream" from the Jetson.
+
+    • NDI_Source_Sony_RGB — NDI Media Source, bound to the Sony camera NDI publisher.
+
+    • T_NDI_ZED_Depth — NDI Media Texture 2D bound to NDI_Source_ZED_Depth.
+
+    • T_NDI_Sony_RGB — NDI Media Texture 2D bound to NDI_Source_Sony_RGB.
+
+    • RT_ZED_Depth — Render Target 2D (1920×1080, RGBA8) that the blueprint bridge writes to every tick.
+
+    • RT_ZED_Reprojected — Render Target 2D that ADepthReprojectionActor writes to every tick.
+
+    • RT_Composure_Output — Render Target 2D holding the final Composure composite.
+
+    • M_NDI_to_RT — unlit material that reads T_NDI_ZED_Depth's RGB and outputs to Emissive Color, used by Draw Material to Render Target.
+
+    • M_ZED_DepthReproject — material with the HLSL Custom node performing backward warp reprojection, unchanged from the previous single-machine architecture.
+
+    • NDI_Sender_Composure_Output — NDI Media Sender bound to RT_Composure_Output, publishing as "UE5_Composure_Output".
+
+    • BP_NDI_Receivers — Blueprint Actor placed in the level. Contains two NDI Media Receiver Components (Receiver_Depth, Receiver_RGB) and one NDI Sender Component. Event BeginPlay starts all three; Event Tick runs the blueprint bridge for depth.
+
+## B.3 Network Configuration Summary
+
+    • Local subnet: 192.168.50.0/24
+
+    • Jetson IP: 192.168.50.53
+
+    • ThinkStation IP: 192.168.50.248
+
+    • LiveLink UDP port: 2000 (multicast)
+
+    • ZED SDK loopback stream: 127.0.0.1:30000 (Jetson-local only)
+
+    • NDI streams: dynamic ports, discovered via mDNS or NDI Discovery Server at 192.168.50.248
+
+    • SSH: standard port 22
+
+## B.4 Data Flow Summary
+
+The end-to-end data flow through the distributed pipeline:
+
+    • ZED 2i USB → zed_ndi_streamer.py (Jetson) → ZED SDK loopback stream on localhost:30000
+
+    • ZED SDK loopback → ZED_livelink_mono (Jetson) → LiveLink UDP multicast → UE5 LiveLink plugin → skeleton + camera pose in scene
+
+    • ZED SDK depth → zed_ndi_streamer.py → NDI "ZED_Depth_Stream" → NDI IO plugin (ThinkStation) → T_NDI_ZED_Depth → M_NDI_to_RT → RT_ZED_Depth
+
+    • RT_ZED_Depth → ADepthReprojectionActor (Tick, HLSL reprojection) → RT_ZED_Reprojected
+
+    • Sony ZV-E10 II → AVerMedia capture → NDI Sony_RGB → NDI IO plugin → T_NDI_Sony_RGB → Composure media layer
+
+    • RT_ZED_Reprojected + T_NDI_Sony_RGB + CG scene → Composure compositing → RT_Composure_Output
+
+    • RT_Composure_Output → NDI_Sender_Composure_Output → NDI "UE5_Composure_Output" → OBS NDI Source → OBS NVENC recording

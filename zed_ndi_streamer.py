@@ -7,9 +7,13 @@ Responsibilities
 ----------------
 1. Opens the ZED 2i and enables the SDK loopback stream (127.0.0.1:30000)
    consumed by ZED_livelink_mono for body tracking and camera pose.
-2. Retrieves the per-pixel depth map, refines it (confidence gating plus
-   a hole-fill rule, see below), packs it into an 8-bit grayscale BGRA
-   frame and publishes it over NDI as "ZED_Depth_Stream".
+2. Retrieves the per-pixel depth map, removes unreliable pixels (confidence
+   gating), encodes the result as an 8-bit grayscale BGRA frame and publishes
+   it over NDI as "ZED_Depth_Stream".
+
+Hole filling is NOT performed here. Removed pixels are marked explicitly in
+the stream (see "Encoding") and the receiving renderer fills them on the GPU.
+This keeps the Jetson CPU cost and the added latency of the fill at zero.
 
 Threaded pipeline
 -----------------
@@ -18,7 +22,7 @@ as the camera delivers it instead of waiting for the previous frame to be
 processed and sent:
 
     capture (main thread) : grab, retrieve depth, copy into a pooled buffer
-    process thread        : hole fill (optional), normalise, pack to BGRA
+    process thread        : encode to 8-bit codes, pack to BGRA
     send thread           : NDI send
 
 The stages are connected by bounded queues holding QUEUE_DEPTH frames. When a
@@ -31,14 +35,40 @@ of the loopback stream consumed by ZED_livelink_mono, because the SDK emits
 one stream frame per grab() call.
 
 Python threads share one interpreter lock. grab() and retrieve_measure() in
-pyzed release it, and NumPy and OpenCV release it during heavy array work.
-The synchronous NDI send call does not release it, so the send thread can
-delay the other threads for the duration of each send. The optional
---async-send flag shortens that interval by using the asynchronous send call.
+pyzed release it, and NumPy releases it during heavy array work. The
+synchronous NDI send call does not release it, so the send thread can delay
+the other threads for the duration of each send. The optional --async-send
+flag shortens that interval by using the asynchronous send call.
 
-Depth refinement (occlusion pipeline, stage 1 and stage 1b)
------------------------------------------------------------
-Stage 1, confidence gating:
+Encoding
+--------
+Every output pixel is one 8-bit code, written to the B, G and R channels
+(alpha is 255):
+
+    code 0 .. CODE_MAX_VALID (235)   valid depth, linear between --depth-min
+                                     (code 0) and --depth-max (code 235).
+                                     Depth outside the range is clamped, and
+                                     +inf (beyond the sensor range) is valid
+                                     far depth, i.e. code 235.
+    code CODE_INVALID (255)          no usable depth: the pixel was removed by
+                                     the confidence gate or the sensor found no
+                                     stereo correspondence (NaN).
+
+Codes 236 .. 254 are never produced. They form a guard band so that small
+value changes caused by video compression in the transport cannot turn a valid
+code into the invalid code. The receiver treats every code above
+CODE_INVALID_THRESHOLD (245) as invalid.
+
+Valid far depth and invalid depth are deliberately different codes. A receiver
+can therefore tell "something is far away" from "the sensor does not know",
+which is needed for the fill to behave correctly in rooms of any size.
+
+The renderer must use the same depth range and the same code layout. The
+startup banner prints the values to enter in Unreal Engine.
+
+Depth refinement (occlusion pipeline, stage 1)
+----------------------------------------------
+Confidence gating:
     The ZED SDK assigns every depth pixel a confidence value in [1, 100],
     where a lower value means a more reliable measurement. Pixels whose
     confidence exceeds RuntimeParameters.confidence_threshold are removed
@@ -47,23 +77,11 @@ Stage 1, confidence gating:
     silhouette edges, gaps between limbs and torso, and persistent
     unreliable regions on the body.
 
-Stage 1b, hole fill:
-    A removed pixel would otherwise be written as DEPTH_MAX_M (far), which
-    makes the compositor show CG at that pixel. At a silhouette this
-    appears as a halo of CG on the performer. Each removed (NaN) pixel is
-    therefore replaced by the closest valid depth found within
-    --fill-radius pixels. Pixels with no valid neighbour in range stay
-    missing and are written as far. Only removed pixels are modified;
-    valid pixels are never changed. Showing the plate where CG should have
-    been visible is a smaller visual error than showing CG on the
-    performer, which is why the closest neighbouring surface is chosen.
-
 Console commands (type the command and press Enter in the streamer terminal)
 ----------------------------------------------------------------------------
     b          Toggle bypass. Bypass restores the original behaviour:
-               SDK default confidence (95) and no hole fill.
+               SDK default confidence (95).
     c <0-100>  Set the confidence threshold while running.
-    f <0-25>   Set the hole-fill radius in pixels (0 disables the fill).
     h          Print this list.
 
 Timing log (every TIMING_INTERVAL_S seconds)
@@ -77,12 +95,7 @@ Timing log (every TIMING_INTERVAL_S seconds)
                      Mean/maximum duration of each stage in milliseconds.
     latency          Mean/maximum time from the end of grab() to the end of
                      the NDI send for the same frame, in milliseconds.
-
-Dependencies
-------------
-OpenCV (cv2) is used for the fill when it is installed. Without it a pure
-NumPy implementation is used, which produces the same result more slowly.
-The per-frame timing log reports the processing cost in both cases.
+    no-data          Share of pixels written as CODE_INVALID.
 """
 
 import argparse
@@ -98,28 +111,22 @@ import numpy as np
 import pyzed.sl as sl
 import NDIlib as ndi
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
+# Default depth range in metres, changeable with --depth-min / --depth-max.
+# Valid depth is mapped linearly onto codes 0 .. CODE_MAX_VALID. The same range
+# must be entered in the Unreal Engine materials (metres * 100 = centimetres).
+DEFAULT_DEPTH_MIN_M = 0.5
+DEFAULT_DEPTH_MAX_M = 6.0
 
-# Depth range constants in metres.
-# These define the physical working range of the depth map.
-# Pixels closer than DEPTH_MIN_M are clamped to 0.0 (black).
-# Pixels farther than DEPTH_MAX_M are clamped to 1.0 (white).
-# These values must match DepthMin_cm and DepthMax_cm in the UE5 material
-# (converted: DEPTH_MIN_M * 100 = DepthMin_cm, DEPTH_MAX_M * 100 = DepthMax_cm).
-DEPTH_MIN_M = 0.5
-DEPTH_MAX_M = 6.0
-DEPTH_RANGE_M = DEPTH_MAX_M - DEPTH_MIN_M
+# 8-bit code layout (see "Encoding" in the module docstring).
+CODE_MAX_VALID = 235
+CODE_INVALID = 255
+CODE_INVALID_THRESHOLD = 245
 
 # Confidence threshold applied by the ZED SDK when no value is requested.
 SDK_DEFAULT_CONFIDENCE = 95
 
 # Defaults for the refinement stages.
 DEFAULT_CONFIDENCE = 50
-DEFAULT_FILL_RADIUS_PX = 0
-MAX_FILL_RADIUS_PX = 25
 
 # Interval between timing log lines, in seconds.
 TIMING_INTERVAL_S = 5.0
@@ -145,32 +152,23 @@ JOIN_TIMEOUT_S = 2.0
 # Number of grab attempts (10 ms apart) allowed while waiting for the first frame.
 PRIME_ATTEMPTS = 500
 
-# Stand-in value for "no valid depth" inside the neighbourhood minimum.
-# Larger than any physical depth in metres, so it never wins a minimum.
-NO_DATA_SENTINEL = np.float32(1.0e6)
-
 
 class StreamState:
     """Mutable refinement settings, changed at runtime from the console."""
 
-    def __init__(self, confidence, fill_radius, bypass):
+    def __init__(self, confidence, bypass, depth_min_m, depth_max_m):
         self.confidence = confidence
-        self.fill_radius = fill_radius
         self.bypass = bypass
+        self.depth_min_m = depth_min_m
+        self.depth_max_m = depth_max_m
 
     def active_confidence(self):
         return SDK_DEFAULT_CONFIDENCE if self.bypass else self.confidence
 
-    def active_fill_radius(self):
-        return 0 if self.bypass else self.fill_radius
-
     def describe(self):
         if self.bypass:
-            return f"BYPASS (SDK default confidence {SDK_DEFAULT_CONFIDENCE}, no fill)"
-        return (
-            f"REFINED (confidence <= {self.confidence}, "
-            f"fill radius {self.fill_radius} px)"
-        )
+            return f"BYPASS (SDK default confidence {SDK_DEFAULT_CONFIDENCE})"
+        return f"REFINED (confidence <= {self.confidence})"
 
 
 def parse_arguments():
@@ -188,20 +186,29 @@ def parse_arguments():
         ),
     )
     parser.add_argument(
-        "--fill-radius",
-        type=int,
-        default=DEFAULT_FILL_RADIUS_PX,
+        "--depth-min",
+        type=float,
+        default=DEFAULT_DEPTH_MIN_M,
         help=(
-            "Maximum distance in pixels over which a removed pixel is filled "
-            "from the closest valid neighbour. 0 disables the fill. "
-            f"Default: {DEFAULT_FILL_RADIUS_PX}."
+            "Depth in metres encoded as code 0 (nearest). Must match the "
+            f"renderer. Default: {DEFAULT_DEPTH_MIN_M}."
+        ),
+    )
+    parser.add_argument(
+        "--depth-max",
+        type=float,
+        default=DEFAULT_DEPTH_MAX_M,
+        help=(
+            "Depth in metres encoded as the farthest valid code. Choose the "
+            "deepest distance the compositing has to resolve in the studio. "
+            f"Must match the renderer. Default: {DEFAULT_DEPTH_MAX_M}."
         ),
     )
     parser.add_argument(
         "--bypass",
         action="store_true",
         help=(
-            "Start in bypass mode (SDK default confidence, no fill). "
+            "Start in bypass mode (SDK default confidence). "
             "Bypass can be toggled at runtime with the 'b' console command."
         ),
     )
@@ -218,80 +225,46 @@ def parse_arguments():
     args = parser.parse_args()
     if not 0 <= args.confidence <= 100:
         parser.error("--confidence must be in the range 0-100")
-    if not 0 <= args.fill_radius <= MAX_FILL_RADIUS_PX:
-        parser.error(f"--fill-radius must be in the range 0-{MAX_FILL_RADIUS_PX}")
+    if args.depth_min < 0.0 or args.depth_max <= args.depth_min:
+        parser.error(
+            "--depth-max must be greater than --depth-min, and --depth-min must not be negative"
+        )
     return args
 
 
-def min_filter(values, radius_px):
-    """Minimum over a square neighbourhood of side 2 * radius_px + 1.
+class DepthEncoder:
+    """Encodes a float32 depth map in metres into the 8-bit code layout and
+    writes it into a BGRA buffer. Scratch buffers are allocated once."""
 
-    Uses OpenCV when available and an equivalent separable NumPy
-    implementation otherwise. Pixels outside the image never contribute.
-    """
-    if cv2 is not None:
-        kernel_size = 2 * radius_px + 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_size, kernel_size))
-        return cv2.erode(
-            values,
-            kernel,
-            borderType=cv2.BORDER_CONSTANT,
-            borderValue=float(NO_DATA_SENTINEL),
-        )
+    def __init__(self, height, width, depth_min_m, depth_max_m):
+        self.depth_min_m = float(depth_min_m)
+        self.scale = CODE_MAX_VALID / (float(depth_max_m) - float(depth_min_m))
+        self._scratch = np.empty((height, width), dtype=np.float32)
+        self._codes = np.empty((height, width), dtype=np.uint8)
+        self._missing = np.empty((height, width), dtype=bool)
 
-    height, width = values.shape
-    padded = np.pad(
-        values, radius_px, mode="constant", constant_values=NO_DATA_SENTINEL
-    )
-    horizontal = padded[:, 0:width].copy()
-    for shift in range(1, 2 * radius_px + 1):
-        np.minimum(horizontal, padded[:, shift : shift + width], out=horizontal)
-    result = horizontal[0:height].copy()
-    for shift in range(1, 2 * radius_px + 1):
-        np.minimum(result, horizontal[shift : shift + height], out=result)
-    return result
-
-
-def fill_removed_depth(depth_m, radius_px):
-    """Replace NaN (removed or missing) pixels with the closest valid depth
-    found within radius_px pixels.
-
-    Only NaN pixels are modified. Infinite values (beyond the sensor range
-    in either direction) are neither filled nor used as a source, so the
-    far and near sentinels keep their meaning. Pixels with no valid
-    neighbour in range remain NaN.
-
-    Returns (filled_depth, removed_pixel_count, filled_pixel_count).
-    """
-    removed = np.isnan(depth_m)
-    removed_count = int(np.count_nonzero(removed))
-    if removed_count == 0 or radius_px <= 0:
-        return depth_m, removed_count, 0
-
-    candidates = np.where(np.isfinite(depth_m), depth_m, NO_DATA_SENTINEL).astype(
-        np.float32, copy=False
-    )
-    nearest = min_filter(candidates, radius_px)
-    fillable = removed & (nearest < NO_DATA_SENTINEL)
-    filled_count = int(np.count_nonzero(fillable))
-    return np.where(fillable, nearest, depth_m), removed_count, filled_count
-
-
-def pack_depth_to_bgra(depth_m, bgra):
-    """Normalise depth in metres to uint8 and write it into a preallocated
-    BGRA buffer (R = G = B = normalised depth, A = 255).
-
-    Invalid values are mapped to the far limit so CG composites through
-    regions where depth cannot be measured instead of being blocked by
-    phantom near values.
-    """
-    depth_m = np.nan_to_num(
-        depth_m, nan=DEPTH_MAX_M, posinf=DEPTH_MAX_M, neginf=DEPTH_MIN_M
-    )
-    depth_norm = np.clip((depth_m - DEPTH_MIN_M) / DEPTH_RANGE_M, 0.0, 1.0)
-    depth_uint8 = (depth_norm * 255.0).astype(np.uint8)
-    bgra[:, :, 0:3] = depth_uint8[:, :, np.newaxis]
-    return bgra
+    def encode(self, depth_m, bgra):
+        """Writes the codes of depth_m into bgra[:, :, 0:3] and returns the
+        number of pixels written as CODE_INVALID."""
+        scratch = self._scratch
+        missing = self._missing
+        np.isnan(depth_m, out=missing)
+        # Linear map to code units. +/-inf are clamped to the valid range.
+        np.subtract(depth_m, self.depth_min_m, out=scratch)
+        np.multiply(scratch, self.scale, out=scratch)
+        np.clip(scratch, 0.0, CODE_MAX_VALID, out=scratch)
+        # +0.5 turns the truncating cast below into rounding to nearest.
+        np.add(scratch, 0.5, out=scratch)
+        # NaN would make the float-to-integer cast undefined. fmax returns the
+        # other operand when one is NaN, so removed pixels become 0 here and
+        # are overwritten with CODE_INVALID afterwards.
+        np.fmax(scratch, 0.0, out=scratch)
+        self._codes[...] = scratch  # float32 -> uint8 (truncation)
+        np.putmask(self._codes, missing, CODE_INVALID)
+        bgra[:, :, 0] = self._codes
+        bgra[:, :, 1] = self._codes
+        bgra[:, :, 2] = self._codes
+        return int(np.count_nonzero(missing))
 
 
 def handle_console_command(command, state):
@@ -308,17 +281,8 @@ def handle_console_command(command, state):
             if not 0 <= value <= 100:
                 raise ValueError("confidence must be in the range 0-100")
             state.confidence = value
-        elif name == "f" and len(parts) == 2:
-            value = int(parts[1])
-            if not 0 <= value <= MAX_FILL_RADIUS_PX:
-                raise ValueError(
-                    f"fill radius must be in the range 0-{MAX_FILL_RADIUS_PX}"
-                )
-            state.fill_radius = value
         elif name == "h":
-            print(
-                "[HELP] b = toggle bypass | c <0-100> = confidence | f <0-25> = fill radius"
-            )
+            print("[HELP] b = toggle bypass | c <0-100> = confidence")
             return
         else:
             print(f"[WARN] Unknown command '{command}'. Type 'h' for the list.")
@@ -411,7 +375,6 @@ class PipelineStats:
             "latency_ms": 0.0,
             "latency_max": 0.0,
             "removed": 0,
-            "filled": 0,
             "pixels": 0,
         }
 
@@ -422,14 +385,13 @@ class PipelineStats:
             v["capture_ms"] += ms
             v["capture_max"] = max(v["capture_max"], ms)
 
-    def add_process(self, ms, removed, filled, pixels):
+    def add_process(self, ms, removed, pixels):
         with self._lock:
             v = self._values
             v["processed"] += 1
             v["process_ms"] += ms
             v["process_max"] = max(v["process_max"], ms)
             v["removed"] += removed
-            v["filled"] += filled
             v["pixels"] += pixels
 
     def add_send(self, ms, latency_ms):
@@ -463,6 +425,7 @@ class Pipeline:
 
     def __init__(self, state, height, width, ndi_sender, async_send=False):
         self.state = state
+        self.encoder = DepthEncoder(height, width, state.depth_min_m, state.depth_max_m)
         self.async_send = async_send
         self.height = height
         self.width = width
@@ -551,28 +514,20 @@ class Pipeline:
                 continue
 
             t0 = time.perf_counter()
-            # Stage 1b: fill removed pixels from the closest valid neighbour.
-            depth, removed_count, filled_count = fill_removed_depth(
-                frame.data, self.state.active_fill_radius()
-            )
             bgra = self._acquire(self.bgra_pool)
             if bgra is None:
                 self.raw_pool.put(frame.data)
                 self.stats.add_drop("send")
                 continue
-            pack_depth_to_bgra(depth, bgra)
+            removed_count = self.encoder.encode(frame.data, bgra)
             t1 = time.perf_counter()
 
-            # depth may alias frame.data, so the buffer is released only after
-            # packing has finished.
             self.raw_pool.put(frame.data)
             dropped = self.send_queue.put(Frame(bgra, frame.t_grab))
             if dropped is not None:
                 self.bgra_pool.put(dropped.data)
                 self.stats.add_drop("send")
-            self.stats.add_process(
-                (t1 - t0) * 1000.0, removed_count, filled_count, depth.size
-            )
+            self.stats.add_process((t1 - t0) * 1000.0, removed_count, frame.data.size)
 
     # ---- send stage -------------------------------------------------------
 
@@ -633,8 +588,7 @@ def format_timing(snapshot, elapsed_s, state):
         f"process {snapshot['process_ms'] / processed:5.1f}/{snapshot['process_max']:5.1f} ms | "
         f"send {snapshot['send_ms'] / sent:5.1f}/{snapshot['send_max']:5.1f} ms | "
         f"latency {snapshot['latency_ms'] / sent:5.1f}/{snapshot['latency_max']:5.1f} ms | "
-        f"no-data {100.0 * snapshot['removed'] / pixels:5.2f}% | "
-        f"filled {100.0 * snapshot['filled'] / pixels:5.2f}%"
+        f"no-data {100.0 * snapshot['removed'] / pixels:5.2f}%"
     )
 
 
@@ -651,7 +605,7 @@ def read_depth_shape(zed, runtime, depth_measure):
 
 def main():
     args = parse_arguments()
-    state = StreamState(args.confidence, args.fill_radius, args.bypass)
+    state = StreamState(args.confidence, args.bypass, args.depth_min, args.depth_max)
 
     zed = sl.Camera()
 
@@ -663,7 +617,7 @@ def main():
     # Explicitly set the coordinate unit to METER.
     # The ZED SDK default is MILLIMETER. Without this line, sl.MEASURE.DEPTH
     # returns values in the range 300-15000 (millimetres) instead of 0.3-15.0 (metres),
-    # which breaks the normalisation against DEPTH_MIN_M and DEPTH_MAX_M above.
+    # which breaks the normalisation against the --depth-min and --depth-max range.
     init_params.coordinate_units = sl.UNIT.METER
 
     err = zed.open(init_params)
@@ -699,15 +653,20 @@ def main():
         f"({'asynchronous' if args.async_send else 'synchronous'} NDI send)"
     )
     print(" Coordinate unit: METER")
-    print(f" Depth range: {DEPTH_MIN_M}m (black = 0.0) to {DEPTH_MAX_M}m (white = 1.0)")
-    print(" Encoding: linear grayscale BGRA uint8 - R channel = normalised depth")
     print(
-        f" Fill backend: {'OpenCV' if cv2 is not None else 'NumPy (slower; install OpenCV for lower cost)'}"
+        f" Depth range: {state.depth_min_m} m (code 0) to {state.depth_max_m} m "
+        f"(code {CODE_MAX_VALID})"
     )
+    print(
+        f" Invalid pixels: code {CODE_INVALID} (receiver threshold > {CODE_INVALID_THRESHOLD})"
+    )
+    print(
+        f" Unreal Engine: DepthMin = {state.depth_min_m * 100:g} cm, "
+        f"DepthMax = {state.depth_max_m * 100:g} cm"
+    )
+    print(" Encoding: linear grayscale BGRA uint8 - R channel = depth code")
     print(f" [MODE] {state.describe()}")
-    print(
-        " Console: b = toggle bypass | c <0-100> = confidence | f <0-25> = fill radius | h = help"
-    )
+    print(" Console: b = toggle bypass | c <0-100> = confidence | h = help")
     print(" Leave this window open. Press Ctrl+C to stop.")
     print("=======================================================\n")
 

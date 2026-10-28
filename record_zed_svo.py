@@ -57,12 +57,24 @@ Sony frame overlay
 The Sony frame boundary is back-projected onto a plane at a given depth in
 front of the Sony camera and projected into the ZED image, using the Sony
 intrinsics and the Sony-ZED extrinsics. The depth is the detected board
-distance when a board is visible, otherwise a default depth. Intrinsics and
-extrinsics are read from a spatial_calibration.json produced by the pipeline
-(--calib). Without a file the overlay is a rough, boresight-aligned estimate.
-The overlay is only as accurate as the calibration it is built from, and it
-ignores Sony lens distortion. The Sony focal length can be adjusted live
-(sonyfx) to match what the Sony actually shows.
+distance when a board is visible, otherwise a default depth (--overlay-depth,
+`depth`).
+
+Without a calibration file the geometry is manual: the Sony focal length
+(--sony-fx), the measured position of the ZED lens relative to the Sony lens
+(--sony-offset-cm) and a small rotation between the two cameras
+(--sony-rot-deg). All three can be changed live (sonyfx, sonyoff, sonyrot).
+A spatial_calibration.json (--calib) replaces them, but it is valid only for
+the Sony zoom range, SteadyShot and lens settings it was recorded with.
+The overlay ignores Sony lens distortion and is exact only on the plane at the
+chosen depth; objects at other depths are displaced by parallax.
+
+Tint (green-magenta)
+--------------------
+The ZED SDK offers no tint control; white balance moves the colour along the
+blue-orange axis only. `tint` applies a green gain to the live preview so a
+purple cast can be judged and corrected by eye. It does not change the camera
+or the recorded SVO. The gain is stored in <name>_settings.json.
 
 Console commands (typed in the SSH terminal, or sent from the web page)
 -----------------------------------------------------------------------
@@ -80,7 +92,15 @@ Console commands (typed in the SSH terminal, or sent from the web page)
     detect on|off        enable or disable live board detection
     overlay on|off       show or hide the Sony frame overlay
     sonyfx <pixels>      set the Sony focal length (pixels) used by the overlay
+    sonyoff <l> <a> <b>  ZED lens position relative to the Sony lens in cm:
+                         to the left of, above, behind (negative = opposite)
+    sonyrot <rx> <ry> <rz>  rotation of the ZED relative to the Sony in degrees
+                         (rx > 0: ZED pitched up, ry > 0: ZED yawed right)
+    sony                 print the current overlay geometry
     depth <metres>       default depth of the overlay plane (no board visible)
+    tint <percent>       preview green gain, e.g. tint 30 (more green, less purple)
+    tint auto            estimate the green gain from the current preview
+    tint off             remove the preview tint correction
     quit                 stop everything and exit
 
 Output files (inside --out-dir)
@@ -184,7 +204,25 @@ NOMINAL_ZED_K = {
 
 # Sony image size is fixed by the HDMI capture path.
 SONY_IMAGE_SIZE = (1920, 1080)
-DEFAULT_SONY_FX = 2000.0
+
+# Default Sony overlay geometry, used when no calibration file is given.
+# The focal length is valid ONLY for the current Sony set-up (16 mm end of the
+# PZ 16-50 lens, optical zoom only, SteadyShot off, 1080p HDMI output). It was
+# estimated from the width and height of the LED wall in a Sony frame and in a
+# ZED frame, and should be confirmed with the `sonyfx` command.
+DEFAULT_SONY_FX = 1350.0
+# Physical position of the ZED left lens relative to the Sony lens, in cm,
+# viewed from behind the rig: (to the left of the Sony, above the Sony,
+# behind the Sony). Measured by hand, lens centre to lens centre.
+DEFAULT_SONY_OFFSET_CM = (7.4, 10.5, 5.0)
+# Rotation of the ZED frame into the Sony frame as a rotation vector in degrees
+# (same convention as `rotation_degrees` in spatial_calibration.json).
+# rx > 0: the ZED is pitched up relative to the Sony; ry > 0: yawed to the right;
+# rz: roll. Estimated from the LED wall position in both views (about +-1 deg).
+DEFAULT_SONY_ROT_DEG = (4.2, 0.55, 0.0)
+
+# Green-gain limits of the preview tint correction, in percent.
+TINT_MIN_PCT, TINT_MAX_PCT = -50.0, 200.0
 
 # Colours (BGR) used by the preview overlays.
 COLOR_OK = (80, 200, 80)
@@ -330,6 +368,60 @@ class CameraSettings:
         }
 
 
+class TintCorrection:
+    """Green-magenta correction applied to the PREVIEW image only.
+
+    White balance on the ZED moves the colour along one axis only (blue to
+    orange, through the single colour-temperature value). A purple or magenta
+    cast is an error on the other axis (too little green relative to red and
+    blue), which the SDK exposes no control for. This class multiplies the green
+    channel of the preview by a gain so that the image can be judged by eye.
+
+    It does not change the camera, the SVO file or the board detection: those
+    use the uncorrected image. The gain is written to the settings file of each
+    recording so that the same correction can be re-applied to extracted frames.
+    """
+
+    def __init__(self, percent=0.0):
+        self.percent = 0.0
+        self._lut = None
+        self.set_percent(percent)
+
+    @property
+    def active(self):
+        return abs(self.percent) > 1e-9
+
+    @property
+    def green_gain(self):
+        return 1.0 + self.percent / 100.0
+
+    def set_percent(self, percent):
+        """Set the green gain as a percentage change (+30 means green x 1.30)."""
+        self.percent = float(min(TINT_MAX_PCT, max(TINT_MIN_PCT, percent)))
+        table = np.arange(256, dtype=np.float32) * self.green_gain
+        self._lut = np.clip(np.rint(table), 0, 255).astype(np.uint8)
+
+    def set_from_channel_means(self, mean_bgr):
+        """Gray-world estimate of the green gain from mean (B, G, R) values.
+
+        The gain makes the mean green equal to the mean of red and blue. Only
+        the green-magenta axis is touched; the blue-orange axis stays with the
+        camera's white-balance temperature.
+        """
+        b, g, r = (float(v) for v in mean_bgr)
+        if g <= 1.0:
+            raise ValueError("green channel too dark to estimate a gain")
+        self.set_percent(((r + b) / 2.0 / g - 1.0) * 100.0)
+
+    def apply(self, bgr):
+        """Return the image with the green gain applied (the input is not modified)."""
+        if not self.active:
+            return bgr
+        out = bgr.copy()
+        out[:, :, 1] = cv2.LUT(np.ascontiguousarray(bgr[:, :, 1]), self._lut)
+        return out
+
+
 def read_zed_intrinsics(cam):
     """Rectified left-camera intrinsics reported by the SDK, or None."""
     try:
@@ -355,11 +447,37 @@ def read_zed_intrinsics(cam):
 # ---------------------------------------------------------------------------
 
 
+def rotation_from_degrees(rvec_deg):
+    """Rotation matrix from a rotation vector given in degrees (Rodrigues formula)."""
+    rvec = np.radians(np.asarray(rvec_deg, dtype=np.float64).reshape(3))
+    angle = float(np.linalg.norm(rvec))
+    if angle < 1e-12:
+        return np.eye(3)
+    k = rvec / angle
+    kx = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + np.sin(angle) * kx + (1.0 - np.cos(angle)) * (kx @ kx)
+
+
+def rotation_to_degrees(matrix):
+    """Rotation vector in degrees of a rotation matrix (inverse of the above)."""
+    m = np.asarray(matrix, dtype=np.float64).reshape(3, 3)
+    cos_a = np.clip((np.trace(m) - 1.0) / 2.0, -1.0, 1.0)
+    angle = float(np.arccos(cos_a))
+    if angle < 1e-9:
+        return np.zeros(3)
+    axis = np.array([m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]])
+    norm = np.linalg.norm(axis)
+    if norm < 1e-9:  # rotation by ~180 degrees; the axis is not needed for display
+        return np.array([np.degrees(angle), 0.0, 0.0])
+    return np.degrees(angle) * axis / norm
+
+
 class SonyView:
     """Projects the Sony frame boundary and 3x3 grid into the ZED image.
 
     Conventions: OpenCV camera frames (x right, y down, z forward), metres.
-    The extrinsics follow the pipeline file: X_sony = R @ X_zed + T.
+    The extrinsics follow the pipeline file: X_sony = R @ X_zed + T, so T is the
+    position of the ZED origin (its left lens) expressed in the Sony frame.
     """
 
     def __init__(self, sony_k, sony_size, zed_k, rotation, translation, source):
@@ -378,6 +496,35 @@ class SonyView:
         ratio = self.fy / self.fx
         self.fx = float(fx)
         self.fy = float(fx) * ratio
+
+    def set_offset_cm(self, left, above, behind):
+        """Set T from the physical offset of the ZED lens relative to the Sony lens.
+
+        left / above / behind are positive when the ZED lens is to the left of,
+        above, and behind the Sony lens, seen from behind the rig. In the Sony
+        frame (x right, y down, z forward) this is T = (-left, -above, -behind).
+        """
+        self.T = -np.array([left, above, behind], dtype=np.float64) / 100.0
+
+    def offset_cm(self):
+        """Current (left, above, behind) offset in cm; inverse of set_offset_cm."""
+        return tuple(float(v) for v in (-self.T * 100.0))
+
+    def set_rotation_deg(self, rx, ry, rz):
+        """Set R from a rotation vector in degrees (ZED frame into Sony frame)."""
+        self.R = rotation_from_degrees([rx, ry, rz])
+
+    def rotation_deg(self):
+        return tuple(float(v) for v in rotation_to_degrees(self.R))
+
+    def describe(self):
+        left, above, behind = self.offset_cm()
+        rx, ry, rz = self.rotation_deg()
+        return (
+            f"fx {self.fx:.0f} px | ZED lens {left:+.1f} cm left, {above:+.1f} cm "
+            f"above, {behind:+.1f} cm behind the Sony | rotation {rx:+.2f} "
+            f"{ry:+.2f} {rz:+.2f} deg (pitch-up, yaw-right, roll) | {self.source}"
+        )
 
     def zed_point_to_sony(self, p_zed):
         """Sony pixel (u, v) and Sony-frame depth of a 3D point in the ZED frame."""
@@ -457,24 +604,33 @@ def build_sony_view(args, zed_k):
         "cx": SONY_IMAGE_SIZE[0] / 2.0,
         "cy": SONY_IMAGE_SIZE[1] / 2.0,
     }
-    rotation, translation = np.eye(3), np.zeros(3)
-    source = "default (no extrinsics, boresight-aligned)"
+    view = SonyView(sony_k, SONY_IMAGE_SIZE, zed_k, np.eye(3), np.zeros(3), "manual")
+    view.set_offset_cm(*args.sony_offset_cm)
+    view.set_rotation_deg(*args.sony_rot_deg)
     if args.calib:
         try:
             with open(args.calib) as f:
                 calib = json.load(f)
             km = calib["sony_camera_runtime"]["camera_matrix"]
-            sony_k = {"fx": km[0][0], "fy": km[1][1], "cx": km[0][2], "cy": km[1][2]}
-            rotation = calib["extrinsics"]["rotation_matrix_3x3"]
-            translation = calib["extrinsics"]["translation_metres"]
-            source = f"{os.path.basename(args.calib)}"
+            view = SonyView(
+                {"fx": km[0][0], "fy": km[1][1], "cx": km[0][2], "cy": km[1][2]},
+                SONY_IMAGE_SIZE,
+                zed_k,
+                calib["extrinsics"]["rotation_matrix_3x3"],
+                calib["extrinsics"]["translation_metres"],
+                os.path.basename(args.calib),
+            )
+            print(
+                "[WARN] A calibration file is used for the overlay. It is only valid "
+                "if it was produced with the same Sony zoom range, SteadyShot and "
+                "lens settings as the current ones."
+            )
         except (OSError, KeyError, ValueError, TypeError) as exc:
-            print(f"[WARN] Calibration file not usable ({exc}); using defaults.")
+            print(f"[WARN] Calibration file not usable ({exc}); using manual geometry.")
     if args.sony_fx is not None:
-        ratio = sony_k["fy"] / sony_k["fx"]
-        sony_k["fx"], sony_k["fy"] = args.sony_fx, args.sony_fx * ratio
-        source += f", fx overridden to {args.sony_fx:.0f}"
-    return SonyView(sony_k, SONY_IMAGE_SIZE, zed_k, rotation, translation, source)
+        view.set_fx(args.sony_fx)
+        view.source += f", fx set to {args.sony_fx:.0f}"
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -650,7 +806,7 @@ class BoardDetector:
 class RecordingSession:
     """Owns the SVO file plus the timestamp, event and board logs of one recording."""
 
-    def __init__(self, cam, out_dir, name, compression, bitrate, settings):
+    def __init__(self, cam, out_dir, name, compression, bitrate, settings, extra=None):
         self.cam = cam
         self.name = name
         self.svo_path = os.path.join(out_dir, f"{name}.svo2")
@@ -704,6 +860,7 @@ class RecordingSession:
                     "fps": settings.fps,
                     "compression": str(compression),
                     "bitrate_kbps": bitrate,
+                    **(extra or {}),
                 },
                 f,
                 indent=2,
@@ -785,12 +942,17 @@ def luma_statistics(bgr):
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     hist = np.bincount(gray.ravel(), minlength=256)
     total = float(gray.size)
+    # Channel means over pixels that are neither crushed nor clipped; used for
+    # the automatic tint estimate.
+    mask = cv2.inRange(gray, 15, 240)
+    chan_means = cv2.mean(bgr, mask=mask)[:3] if cv2.countNonZero(mask) > 0 else None
     return {
         "clip_high": float(hist[250:].sum()) / total,
         "clip_low": float(hist[:6].sum()) / total,
         "mean_luma": float(gray.mean()),
         "sharpness": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
         "hist": hist,
+        "chan_means": chan_means,
     }
 
 
@@ -911,6 +1073,9 @@ input#c{width:220px}
  gain <input id="g" value="30"><button onclick="cmd('gain '+g.value)">set</button>
  wb K <input id="w" value="4500"><button onclick="cmd('wb '+w.value)">set</button>
  <button onclick="cmd('auto')">AUTO</button>
+ tint % <input id="t" value="0"><button onclick="cmd('tint '+t.value)">set</button>
+ <button onclick="cmd('tint auto')">tint auto</button>
+ <button onclick="cmd('tint off')">tint off</button>
 </div>
 <div id="bar">
  <button onclick="cmd('overlay on')">Sony frame on</button>
@@ -1019,7 +1184,9 @@ def local_ip():
 HELP_TEXT = (
     "commands: status | exp <ms> | expp <pct> | gain <0-100> | wb <2800-6500> | "
     "auto | rec [name] | stop | mark [label] | snap | detect on|off | "
-    "overlay on|off | sonyfx <px> | depth <m> | quit"
+    "overlay on|off | sonyfx <px> | sonyoff <left> <above> <behind> (cm) | "
+    "sonyrot <rx> <ry> <rz> (deg) | sony | depth <m> | "
+    "tint <percent>|auto|off | quit"
 )
 
 BOARD_RESULT_MAX_AGE_S = 1.0
@@ -1049,6 +1216,7 @@ class Recorder:
         self.overlay_enabled = not args.no_overlay
         self.overlay_depth = args.overlay_depth
         self.zed_k = None
+        self.tint = TintCorrection(args.tint)
         self._last_submit = 0.0
         self._last_logged_seq = 0
         os.makedirs(args.out_dir, exist_ok=True)
@@ -1138,8 +1306,8 @@ class Recorder:
                 print(f"[WARN] Board detector could not be created ({exc}).")
         self.sony = build_sony_view(self.args, self.zed_k)
         print(
-            f"[INFO] Sony frame overlay: fx {self.sony.fx:.0f} px, source: "
-            f"{self.sony.source}, {'ON' if self.overlay_enabled else 'OFF'}"
+            f"[INFO] Sony frame overlay {'ON' if self.overlay_enabled else 'OFF'}: "
+            f"{self.sony.describe()}"
         )
 
     # -- recording ----------------------------------------------------------
@@ -1161,11 +1329,32 @@ class Recorder:
                 COMPRESSIONS[self.args.compression],
                 self.args.bitrate,
                 self.settings,
+                extra=self._session_metadata(),
             )
         except (RuntimeError, OSError) as exc:
             self.session = None
             return f"recording failed: {exc}"
         return f"recording -> {self.session.svo_path}"
+
+    def _session_metadata(self):
+        """Preview tint and overlay geometry, stored in the settings file."""
+        meta = {
+            "preview_tint_green_percent": round(self.tint.percent, 2),
+            "preview_tint_note": "applied to the live preview only; the SVO is uncorrected",
+        }
+        if self.sony is not None:
+            left, above, behind = self.sony.offset_cm()
+            meta["sony_overlay"] = {
+                "fx": round(self.sony.fx, 1),
+                "zed_lens_left_above_behind_cm": [
+                    round(left, 2),
+                    round(above, 2),
+                    round(behind, 2),
+                ],
+                "rotation_deg": [round(v, 3) for v in self.sony.rotation_deg()],
+                "source": self.sony.source,
+            }
+        return meta
 
     def stop_recording(self):
         if self.session is None:
@@ -1231,6 +1420,22 @@ class Recorder:
                     return "sonyfx must be between 300 and 6000 pixels"
                 self.sony.set_fx(value)
                 return f"Sony focal length set to {value:.0f} px (overlay only)"
+            if cmd == "sonyoff":
+                left, above, behind = (float(v) for v in rest[:3])
+                if max(abs(left), abs(above), abs(behind)) > 100.0:
+                    return "sonyoff needs three values in cm, each within +-100"
+                self.sony.set_offset_cm(left, above, behind)
+                return f"overlay offset: {self.sony.describe()}"
+            if cmd == "sonyrot":
+                rx, ry, rz = (float(v) for v in rest[:3])
+                if max(abs(rx), abs(ry), abs(rz)) > 30.0:
+                    return "sonyrot needs three angles in degrees, each within +-30"
+                self.sony.set_rotation_deg(rx, ry, rz)
+                return f"overlay rotation: {self.sony.describe()}"
+            if cmd == "sony":
+                return self.sony.describe()
+            if cmd == "tint":
+                return self._set_tint(rest[0].lower())
             if cmd == "depth":
                 value = float(rest[0])
                 if not 0.2 <= value <= 10.0:
@@ -1254,6 +1459,33 @@ class Recorder:
         if word in ("off", "0", "false"):
             return False
         raise ValueError(word)
+
+    def _set_tint(self, word):
+        """Handle `tint <percent>`, `tint auto` and `tint off`."""
+        if word in ("off", "reset"):
+            self.tint.set_percent(0.0)
+            return "preview tint correction off"
+        if word == "auto":
+            means = self.last_stats["chan_means"] if self.last_stats else None
+            if means is None:
+                return (
+                    "tint auto: no usable preview frame yet (or the image is clipped)"
+                )
+            try:
+                self.tint.set_from_channel_means(means)
+            except ValueError as exc:
+                return f"tint auto failed: {exc}"
+            b, g, r = means
+            return (
+                f"tint auto: green gain {self.tint.green_gain:.2f} "
+                f"({self.tint.percent:+.0f}%) from channel means "
+                f"R {r:.0f} G {g:.0f} B {b:.0f}; preview only"
+            )
+        self.tint.set_percent(float(word))
+        return (
+            f"preview green gain {self.tint.green_gain:.2f} "
+            f"({self.tint.percent:+.0f}%); preview only, the SVO is not changed"
+        )
 
     def _toggle_detect(self, word):
         flag = self._parse_flag(word)
@@ -1332,6 +1564,15 @@ class Recorder:
             COLOR_INFO,
         )
 
+    def tint_line(self):
+        if not self.tint.active:
+            return "TINT off (preview shows the raw colours)", COLOR_MUTED
+        return (
+            f"TINT green x{self.tint.green_gain:.2f} ({self.tint.percent:+.0f}%)  "
+            "preview only; SVO uncorrected",
+            COLOR_MUTED,
+        )
+
     def status_text(self):
         d = self.settings.describe()
         lines = [
@@ -1358,6 +1599,9 @@ class Recorder:
         lines.append(self.board_line(result)[0])
         _, depth = self.sony_cell_of(result)
         lines.append(self.sony_line(depth or self.overlay_depth, depth is not None)[0])
+        if self.sony is not None:
+            lines.append("sony overlay: " + self.sony.describe())
+        lines.append(self.tint_line()[0])
         free_gb = shutil.disk_usage(self.args.out_dir).free / 1e9
         lines.append(f"disk free {free_gb:.1f} GB")
         return "\n".join(lines)
@@ -1483,7 +1727,8 @@ class Recorder:
                     prev_mat, sl.VIEW.LEFT, sl.MEM.CPU, sl.Resolution(prev_w, prev_h)
                 )
                 bgr = cv2.cvtColor(prev_mat.get_data(), cv2.COLOR_BGRA2BGR)
-                self.last_stats = luma_statistics(bgr)
+                self.last_stats = luma_statistics(bgr)  # statistics use the raw colours
+                bgr = self.tint.apply(bgr)
                 text = self.status_text()
                 self.shared.update_status({"text": text})
                 if server is not None:
@@ -1527,6 +1772,8 @@ class Recorder:
             (board_text, board_color),
             self.sony_line(depth, board_depth is not None),
         ]
+        if self.tint.active:
+            lines.append(self.tint_line())
         bgr = draw_overlay(bgr, lines, st, rec)
         ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
@@ -1583,6 +1830,13 @@ def parse_args():
         type=float,
         default=4500,
         help="white-balance temperature in K, 2800-6500 (default 4500)",
+    )
+    p.add_argument(
+        "--tint",
+        type=float,
+        default=0.0,
+        help="preview-only green gain in percent (e.g. 30 = green x1.30) to "
+        "counter a purple/magenta cast; the SVO is not affected",
     )
     p.add_argument("--resolution", choices=RESOLUTIONS, default="1080")
     p.add_argument("--fps", type=int, default=30, choices=[15, 30, 60, 100])
@@ -1667,13 +1921,37 @@ def parse_args():
     sony.add_argument(
         "--calib",
         default=None,
-        help="spatial_calibration.json for Sony intrinsics and extrinsics",
+        help="spatial_calibration.json for Sony intrinsics and extrinsics "
+        "(only valid for the Sony settings it was recorded with; "
+        "overrides --sony-offset-cm and --sony-rot-deg)",
     )
     sony.add_argument(
         "--sony-fx",
         type=float,
         default=None,
-        help="override the Sony focal length in pixels",
+        help=f"Sony focal length in pixels (default {DEFAULT_SONY_FX:.0f} "
+        "when no calibration file is given)",
+    )
+    sony.add_argument(
+        "--sony-offset-cm",
+        type=float,
+        nargs=3,
+        default=list(DEFAULT_SONY_OFFSET_CM),
+        metavar=("LEFT", "ABOVE", "BEHIND"),
+        help="position of the ZED left lens relative to the Sony lens in cm: "
+        "to the left of, above and behind the Sony, seen from behind "
+        "the rig (default %(default)s)",
+    )
+    sony.add_argument(
+        "--sony-rot-deg",
+        type=float,
+
+        nargs=3,
+        default=list(DEFAULT_SONY_ROT_DEG),
+        metavar=("RX", "RY", "RZ"),
+        help="rotation vector of the ZED frame into the Sony frame in "
+        "degrees; RX>0 = ZED pitched up relative to the Sony, "
+        "RY>0 = yawed right, RZ = roll (default %(default)s)",
     )
     sony.add_argument(
         "--overlay-depth",

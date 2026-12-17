@@ -4,11 +4,12 @@
     "ip": "192.168.50.248",
     "port": 2000,
     "send_bodies": true,
+
     "send_camera_pose": true
   },
   "InitParameters": {
-    "input": "STREAM",
-    "input_path": "127.0.0.1",
+    "input": "USB_ID",
+    "input_path": 0,
     "resolution": "HD1080",
     "fps": 30,
     "depth_mode": "NEURAL",
@@ -23,7 +24,7 @@
   },
   "BodyTrackingParameters":
   {
-    "detection_model": "HUMAN_BODY_ACCURATE",
+    "detection_model": "HUMAN_BODY_FAST",
     "body_format": "BODY_38",
     "confidence": 50,
     "max_range": -1,

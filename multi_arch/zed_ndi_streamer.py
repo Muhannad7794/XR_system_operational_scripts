@@ -1,15 +1,39 @@
 """
 zed_ndi_streamer.py
 
-Jetson-side depth publisher for the distributed VP/AR pipeline.
+Jetson-side publisher for the distributed VP/AR pipeline. One process owns
+the ZED 2i and produces every output from the same grab() call.
 
 Responsibilities
 ----------------
-1. Opens the ZED 2i and enables the SDK loopback stream (127.0.0.1:30000)
-   consumed by ZED_livelink_mono for body tracking and camera pose.
-2. Retrieves the per-pixel depth map, removes unreliable pixels (confidence
+1. Opens the ZED 2i directly (USB, or an SVO file for offline tests) and runs
+   NEURAL depth, positional tracking and body tracking in a single SDK
+   instance. Depth is computed once per frame and shared by all modules.
+2. Sends camera pose and body packets over UDP to the Unreal Engine ZED
+   LiveLink plugin. The packet format is identical to the Stereolabs
+   ZED_livelink_mono sender (see "LiveLink packets"), which this script
+   replaces.
+3. Retrieves the per-pixel depth map, removes unreliable pixels (confidence
    gating), encodes the result as an 8-bit grayscale BGRA frame and publishes
-   it over NDI as "ZED_Depth_Stream".
+   it over NDI as "ZED_Depth_Stream". Every NDI frame carries the ZED image
+   capture time as its NDI timecode.
+
+All outputs of one frame carry the same capture timestamp (ZED
+TIME_REFERENCE.IMAGE, Jetson system clock, nanoseconds since the Unix epoch).
+
+Configuration
+-------------
+Camera, tracking and UDP settings are read from ZEDLiveLinkConfig.json (same
+keys as the former ZED_livelink_mono sender). Depth refinement settings are
+command-line arguments (see --help).
+
+Units and coordinate system
+---------------------------
+The camera runs in MILLIMETER with COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP, the
+same convention as ZED_livelink_mono, so pose and body values are sent without
+conversion. The depth range arguments stay in metres and are converted to
+millimetres once at startup for the depth encoder. The 8-bit codes on the NDI
+stream are unit-free, so the Unreal Engine materials are unaffected.
 
 Hole filling is NOT performed here. Removed pixels are marked explicitly in
 the stream (see "Encoding") and the receiving renderer fills them on the GPU.
@@ -30,15 +54,27 @@ stage falls behind, the oldest waiting frame is dropped, so latency stays
 bounded and the capture thread never blocks. Frame buffers come from
 preallocated pools, so no large array is allocated per frame.
 
-The capture thread keeps the camera grab rate. That rate also sets the rate
-of the loopback stream consumed by ZED_livelink_mono, because the SDK emits
-one stream frame per grab() call.
+The capture thread keeps the camera grab rate. It produces the outputs of each
+frame in order of priority: camera pose packet, then depth map, then body
+packets. Waiting for the body model therefore never delays the camera pose or
+the depth of the same frame. It does delay the next grab() call, so with a
+person in view the loop rate is limited by the body model.
 
 Python threads share one interpreter lock. grab() and retrieve_measure() in
 pyzed release it, and NumPy releases it during heavy array work. The
 synchronous NDI send call does not release it, so the send thread can delay
 the other threads for the duration of each send. The optional --async-send
 flag shortens that interval by using the asynchronous send call.
+
+LiveLink packets
+----------------
+Per successful grab(), in order of priority:
+    one camera pose packet (role 1, Camera), sent before the depth map is
+    retrieved, then one packet per tracked body, sent only when the body data
+    is new (role 2, Animation), after the depth frame has been queued.
+Field names, enum values and the order of the packets follow
+ZED_livelink_mono, including the field name "global_root_posititon" expected
+by the Unreal Engine plugin. NaN values are sent as 0.
 
 Encoding
 --------
@@ -96,12 +132,19 @@ Timing log (every TIMING_INTERVAL_S seconds)
     latency          Mean/maximum time from the end of grab() to the end of
                      the NDI send for the same frame, in milliseconds.
     no-data          Share of pixels written as CODE_INVALID.
+    camera           Camera pose packets per second, and mean/maximum time
+                     from the end of grab() until the packet is sent, in ms.
+    body             Body packets per second, and mean/maximum time spent
+                     waiting for and sending the body data of one frame, in ms.
 """
 
 import argparse
 import collections
+import json
+import os
 import queue
 import select
+import socket
 import sys
 import threading
 import time
@@ -116,6 +159,18 @@ import NDIlib as ndi
 # must be entered in the Unreal Engine materials (metres * 100 = centimetres).
 DEFAULT_DEPTH_MIN_M = 0.5
 DEFAULT_DEPTH_MAX_M = 6.0
+
+# Conversion from the metre-based depth range arguments to the camera unit.
+MM_PER_M = 1000.0
+
+# Default location of the shared camera / tracking / UDP configuration.
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "ZEDLiveLinkConfig.json"
+)
+
+# LiveLink roles, as defined by ZED_livelink_mono and the Unreal Engine plugin.
+ROLE_CAMERA = 1
+ROLE_ANIMATION = 2
 
 # 8-bit code layout (see "Encoding" in the module docstring).
 CODE_MAX_VALID = 235
@@ -213,6 +268,14 @@ def parse_arguments():
         ),
     )
     parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG_PATH,
+        help=(
+            "Path of the camera, tracking and UDP configuration file. "
+            "Default: ZEDLiveLinkConfig.json next to this script."
+        ),
+    )
+    parser.add_argument(
         "--async-send",
         action="store_true",
         help=(
@@ -233,24 +296,27 @@ def parse_arguments():
 
 
 class DepthEncoder:
-    """Encodes a float32 depth map in metres into the 8-bit code layout and
-    writes it into a BGRA buffer. Scratch buffers are allocated once."""
+    """Encodes a float32 depth map into the 8-bit code layout and writes it
+    into a BGRA buffer. Scratch buffers are allocated once.
 
-    def __init__(self, height, width, depth_min_m, depth_max_m):
-        self.depth_min_m = float(depth_min_m)
-        self.scale = CODE_MAX_VALID / (float(depth_max_m) - float(depth_min_m))
+    depth_min and depth_max are given in the unit of the depth map
+    (millimetres in this script)."""
+
+    def __init__(self, height, width, depth_min, depth_max):
+        self.depth_min = float(depth_min)
+        self.scale = CODE_MAX_VALID / (float(depth_max) - float(depth_min))
         self._scratch = np.empty((height, width), dtype=np.float32)
         self._codes = np.empty((height, width), dtype=np.uint8)
         self._missing = np.empty((height, width), dtype=bool)
 
-    def encode(self, depth_m, bgra):
-        """Writes the codes of depth_m into bgra[:, :, 0:3] and returns the
+    def encode(self, depth, bgra):
+        """Writes the codes of depth into bgra[:, :, 0:3] and returns the
         number of pixels written as CODE_INVALID."""
         scratch = self._scratch
         missing = self._missing
-        np.isnan(depth_m, out=missing)
+        np.isnan(depth, out=missing)
         # Linear map to code units. +/-inf are clamped to the valid range.
-        np.subtract(depth_m, self.depth_min_m, out=scratch)
+        np.subtract(depth, self.depth_min, out=scratch)
         np.multiply(scratch, self.scale, out=scratch)
         np.clip(scratch, 0.0, CODE_MAX_VALID, out=scratch)
         # +0.5 turns the truncating cast below into rounding to nearest.
@@ -309,13 +375,15 @@ def poll_console():
 
 class Frame:
     """A buffer travelling through the pipeline together with the time at
-    which its source grab() call returned."""
+    which its source grab() call returned (perf_counter, seconds) and the ZED
+    image capture time (Jetson system clock, nanoseconds since the epoch)."""
 
-    __slots__ = ("data", "t_grab")
+    __slots__ = ("data", "t_grab", "capture_ns")
 
-    def __init__(self, data, t_grab):
+    def __init__(self, data, t_grab, capture_ns):
         self.data = data
         self.t_grab = t_grab
+        self.capture_ns = capture_ns
 
 
 class DropOldestQueue:
@@ -376,6 +444,13 @@ class PipelineStats:
             "latency_max": 0.0,
             "removed": 0,
             "pixels": 0,
+            "ll_packets": 0,
+            "ll_body_packets": 0,
+            "ll_frames": 0,
+            "ll_ms": 0.0,
+            "ll_max": 0.0,
+            "body_ms": 0.0,
+            "body_max": 0.0,
         }
 
     def add_capture(self, ms):
@@ -403,6 +478,17 @@ class PipelineStats:
             v["latency_ms"] += latency_ms
             v["latency_max"] = max(v["latency_max"], latency_ms)
 
+    def add_livelink(self, camera_ms, body_ms, camera_packets, body_packets):
+        with self._lock:
+            v = self._values
+            v["ll_frames"] += 1
+            v["ll_packets"] += camera_packets
+            v["ll_body_packets"] += body_packets
+            v["ll_ms"] += camera_ms
+            v["ll_max"] = max(v["ll_max"], camera_ms)
+            v["body_ms"] += body_ms
+            v["body_max"] = max(v["body_max"], body_ms)
+
     def add_drop(self, stage):
         with self._lock:
             self._values["dropped_" + stage] += 1
@@ -425,7 +511,9 @@ class Pipeline:
 
     def __init__(self, state, height, width, ndi_sender, async_send=False):
         self.state = state
-        self.encoder = DepthEncoder(height, width, state.depth_min_m, state.depth_max_m)
+        self.encoder = DepthEncoder(
+            height, width, state.depth_min_m * MM_PER_M, state.depth_max_m * MM_PER_M
+        )
         self.async_send = async_send
         self.height = height
         self.width = width
@@ -481,7 +569,7 @@ class Pipeline:
 
     # ---- capture side (called from the main thread) ---------------------
 
-    def submit(self, depth_float, t_grab):
+    def submit(self, depth_float, t_grab, capture_ns):
         """Copies the SDK depth buffer into a pooled buffer and queues it.
 
         The copy is required because the SDK overwrites its own buffer on the
@@ -500,7 +588,7 @@ class Pipeline:
             self.stats.add_drop("capture")
             return
         np.copyto(buffer, depth_float)
-        dropped = self.raw_queue.put(Frame(buffer, t_grab))
+        dropped = self.raw_queue.put(Frame(buffer, t_grab, capture_ns))
         if dropped is not None:
             self.raw_pool.put(dropped.data)
             self.stats.add_drop("process")
@@ -523,7 +611,7 @@ class Pipeline:
             t1 = time.perf_counter()
 
             self.raw_pool.put(frame.data)
-            dropped = self.send_queue.put(Frame(bgra, frame.t_grab))
+            dropped = self.send_queue.put(Frame(bgra, frame.t_grab, frame.capture_ns))
             if dropped is not None:
                 self.bgra_pool.put(dropped.data)
                 self.stats.add_drop("send")
@@ -552,6 +640,9 @@ class Pipeline:
 
                 t0 = time.perf_counter()
                 video_frame.data = frame.data
+                # NDI timecode unit is 100 ns. The value is the ZED capture
+                # time in the Unix epoch, matching the NDI timecode convention.
+                video_frame.timecode = frame.capture_ns // 100
                 if self.async_send:
                     ndi.send_send_video_async_v2(self.ndi_sender, video_frame)
                     if pending is not None:
@@ -588,18 +679,287 @@ def format_timing(snapshot, elapsed_s, state):
         f"process {snapshot['process_ms'] / processed:5.1f}/{snapshot['process_max']:5.1f} ms | "
         f"send {snapshot['send_ms'] / sent:5.1f}/{snapshot['send_max']:5.1f} ms | "
         f"latency {snapshot['latency_ms'] / sent:5.1f}/{snapshot['latency_max']:5.1f} ms | "
-        f"no-data {100.0 * snapshot['removed'] / pixels:5.2f}%"
+        f"no-data {100.0 * snapshot['removed'] / pixels:5.2f}% | "
+        f"camera {snapshot['ll_packets'] / elapsed_s:4.1f}/s "
+        f"{snapshot['ll_ms'] / max(snapshot['ll_frames'], 1):4.1f}/{snapshot['ll_max']:4.1f} ms | "
+        f"body {snapshot['ll_body_packets'] / elapsed_s:4.1f}/s "
+        f"{snapshot['body_ms'] / max(snapshot['ll_frames'], 1):4.1f}/{snapshot['body_max']:4.1f} ms"
     )
+
+
+# ---------------------------------------------------------------------------
+# Configuration (ZEDLiveLinkConfig.json)
+# ---------------------------------------------------------------------------
+
+
+class RigConfig:
+    """Camera, tracking and UDP settings read from ZEDLiveLinkConfig.json.
+
+    Keys and defaults follow the former ZED_livelink_mono sender, so the same
+    file configures both."""
+
+    def __init__(self, path):
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        streaming = data.get("StreamingParameters", {})
+        init = data.get("InitParameters", {})
+        tracking = data.get("PositionalTrackingParameters", {})
+        bodies = data.get("BodyTrackingParameters", {})
+
+        self.path = path
+        self.connection_type = str(streaming.get("connection_type", "UNICAST")).upper()
+        self.udp_ip = str(streaming.get("ip", "127.0.0.1"))
+        self.udp_port = int(streaming.get("port", 2000))
+        self.send_bodies = bool(streaming.get("send_bodies", True))
+        self.send_camera_pose = bool(streaming.get("send_camera_pose", True))
+
+        self.input = str(init.get("input", "USB_ID")).upper()
+        self.input_path = init.get("input_path", 0)
+        self.resolution = _enum_from_name(
+            sl.RESOLUTION, init.get("resolution", "HD1080"), "resolution"
+        )
+        self.fps = int(init.get("fps", 30))
+        self.depth_mode = _enum_from_name(
+            sl.DEPTH_MODE, init.get("depth_mode", "NEURAL"), "depth_mode"
+        )
+        self.grab_compute_capping_fps = float(init.get("grab_compute_capping_fps", 0))
+
+        self.set_as_static = bool(tracking.get("set_as_static", False))
+        self.set_floor_as_origin = bool(tracking.get("set_floor_as_origin", False))
+        self.enable_pose_smoothing = bool(tracking.get("enable_pose_smoothing", False))
+        self.enable_area_memory = bool(tracking.get("enable_area_memory", True))
+        self.enable_imu_fusion = bool(tracking.get("enable_imu_fusion", True))
+
+        self.detection_model = _enum_from_name(
+            sl.BODY_TRACKING_MODEL,
+            bodies.get("detection_model", "HUMAN_BODY_ACCURATE"),
+            "detection_model",
+        )
+        self.body_format = _enum_from_name(
+            sl.BODY_FORMAT, bodies.get("body_format", "BODY_38"), "body_format"
+        )
+        self.detection_confidence = float(bodies.get("confidence", 50))
+        self.max_range = float(bodies.get("max_range", -1))
+        self.minimum_keypoints_threshold = int(
+            bodies.get("minimum_keypoints_threshold", -1)
+        )
+        self.skeleton_smoothing = float(bodies.get("skeleton_smoothing", 0.0))
+        self.allow_reduced_precision_inference = bool(
+            bodies.get("allow_reduced_precision_inference", False)
+        )
+
+
+def _enum_from_name(enum_type, name, field):
+    """Returns the member of a pyzed enum named by a config string."""
+    try:
+        return getattr(enum_type, str(name).upper())
+    except AttributeError:
+        raise ValueError(f"Unsupported value '{name}' for '{field}' in the config file")
+
+
+def _enum_int(member):
+    """Integer value of a pyzed enum member, as serialised by the C++ sender."""
+    return int(getattr(member, "value", member))
+
+
+def apply_input(init_params, config):
+    """Selects the camera source. This process owns the camera, so a STREAM
+    input (used by the former two-process setup) falls back to USB id 0."""
+    source = config.input
+    if source == "STREAM":
+        print(
+            "[WARN] Config input is STREAM. This script opens the camera itself; "
+            'using USB_ID 0. Set "input": "USB_ID", "input_path": 0 in the config.'
+        )
+        source, config.input_path = "USB_ID", 0
+    if source == "USB_ID":
+        init_params.set_from_camera_id(int(config.input_path))
+        return f"USB id {int(config.input_path)}"
+    if source == "USB_SERIAL":
+        init_params.set_from_serial_number(int(config.input_path))
+        return f"USB serial {int(config.input_path)}"
+    if source == "SVO":
+        init_params.set_from_svo_file(str(config.input_path))
+        init_params.svo_real_time_mode = True
+        return f"SVO {config.input_path}"
+    raise ValueError(f"Unsupported input '{config.input}' in the config file")
+
+
+# ---------------------------------------------------------------------------
+# LiveLink sender
+# ---------------------------------------------------------------------------
+
+
+def _xyz(row):
+    return {"x": row[0], "y": row[1], "z": row[2]}
+
+
+def _xyzw(row):
+    return {"x": row[0], "y": row[1], "z": row[2], "w": row[3]}
+
+
+def _clean(values):
+    """Converts an array-like to nested Python lists with NaN replaced by 0."""
+    return np.nan_to_num(np.asarray(values, dtype=np.float64), nan=0.0).tolist()
+
+
+class LiveLinkSender:
+    """Builds ZED LiveLink packets and sends them over UDP.
+
+    Packet layout, field names and enum values match ZED_livelink_mono, so the
+    Unreal Engine plugin cannot tell the two senders apart."""
+
+    def __init__(self, config, serial_number, coordinate_system, coordinate_unit):
+        self.address = (config.udp_ip, config.udp_port)
+        self.send_bodies = config.send_bodies
+        self.send_camera_pose = config.send_camera_pose
+        self.body_format = _enum_int(config.body_format)
+        self.serial_number = int(serial_number)
+        self.coordinate_system = _enum_int(coordinate_system)
+        self.coordinate_unit = _enum_int(coordinate_unit)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if config.connection_type == "MULTICAST":
+            self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        self._translation = sl.Translation()
+        self._orientation = sl.Orientation()
+
+    def close(self):
+        self.socket.close()
+
+    def _send(self, packet):
+        payload = json.dumps(packet, separators=(",", ":")).encode("utf-8")
+        try:
+            self.socket.sendto(payload, self.address)
+            return 1
+        except OSError as error:
+            print(f"[WARN] LiveLink send failed: {error}")
+            return 0
+
+    def send_camera(self, frame_id, capture_ns, pose):
+        """Sends the camera packet of one frame. Returns the number of
+        packets sent (0 or 1)."""
+        if not self.send_camera_pose or pose is None:
+            return 0
+        return self._send(self._camera_packet(frame_id, capture_ns, pose))
+
+    def send_body_packets(self, frame_id, bodies):
+        """Sends one packet per tracked body when the body data is new.
+        Returns the number of packets sent."""
+        if not self.send_bodies or bodies is None or not bodies.is_new:
+            return 0
+        # Body packets carry the capture time of the frame the bodies were
+        # computed on, as reported by the SDK.
+        body_ns = bodies.timestamp.get_nanoseconds()
+        body_list = bodies.body_list
+        sent = 0
+        for body in body_list:
+            sent += self._send(
+                self._body_packet(frame_id, body_ns, body, len(body_list), True)
+            )
+        return sent
+
+    def _camera_packet(self, frame_id, capture_ns, pose):
+        translation = _clean(pose.get_translation(self._translation).get())
+        orientation = _clean(pose.get_orientation(self._orientation).get())
+        return {
+            "serial_number": self.serial_number,
+            "frame_id": frame_id,
+            "timestamp": capture_ns,
+            "role": ROLE_CAMERA,
+            "coordinate_system": self.coordinate_system,
+            "coordinate_unit": self.coordinate_unit,
+            "camera_position": _xyz(translation),
+            "camera_orientation": _xyzw(orientation),
+        }
+
+    def _body_packet(self, frame_id, capture_ns, body, body_count, is_new):
+        keypoints = _clean(body.keypoint)
+        return {
+            "frame_id": frame_id,
+            "timestamp": capture_ns,
+            "role": ROLE_ANIMATION,
+            "body_format": self.body_format,
+            "is_new": bool(is_new),
+            "coordinate_system": self.coordinate_system,
+            "coordinate_unit": self.coordinate_unit,
+            "nb_bodies": body_count,
+            "tracking_state": _enum_int(body.tracking_state),
+            "action_state": _enum_int(body.action_state),
+            "id": int(body.id),
+            "position": _xyz(_clean(body.position)),
+            "confidence": _clean([body.confidence])[0],
+            "keypoint_confidence": _clean(body.keypoint_confidence),
+            "keypoint": [_xyz(row) for row in keypoints],
+            "local_position_per_joint": [
+                _xyz(row) for row in _clean(body.local_position_per_joint)
+            ],
+            "local_orientation_per_joint": [
+                _xyzw(row) for row in _clean(body.local_orientation_per_joint)
+            ],
+            # Field name spelled as expected by the Unreal Engine plugin.
+            "global_root_posititon": _xyz(keypoints[0]),
+            "global_root_orientation": _xyzw(_clean(body.global_root_orientation)),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Camera setup
+# ---------------------------------------------------------------------------
 
 
 def read_depth_shape(zed, runtime, depth_measure):
     """Grabs frames until one succeeds and returns the depth array shape
-    (height, width). Returns None if the camera never delivers a frame."""
+    (height, width) together with the depth data of that frame. Returns
+    (None, None) if the camera never delivers a frame."""
     for _ in range(PRIME_ATTEMPTS):
         if zed.grab(runtime) == sl.ERROR_CODE.SUCCESS:
             zed.retrieve_measure(depth_measure, sl.MEASURE.DEPTH)
-            return depth_measure.get_data().shape
+            data = depth_measure.get_data()
+            return data.shape, data
         time.sleep(0.01)
+    return None, None
+
+
+def check_depth_sign(depth):
+    """Verifies that depth values are positive distances in the chosen
+    coordinate system. Returns the median finite depth in millimetres, or
+    None if the frame has no finite depth."""
+    finite = depth[np.isfinite(depth)]
+    if finite.size == 0:
+        return None
+    return float(np.median(finite))
+
+
+def enable_tracking(zed, config):
+    """Enables positional tracking (required by body tracking) and, when body
+    packets are requested, body tracking. Returns an error string or None."""
+    tracking_params = sl.PositionalTrackingParameters()
+    tracking_params.set_floor_as_origin = config.set_floor_as_origin
+    tracking_params.set_as_static = config.set_as_static
+    tracking_params.enable_pose_smoothing = config.enable_pose_smoothing
+    tracking_params.enable_area_memory = config.enable_area_memory
+    tracking_params.enable_imu_fusion = config.enable_imu_fusion
+    err = zed.enable_positional_tracking(tracking_params)
+    if err != sl.ERROR_CODE.SUCCESS:
+        return f"positional tracking: {err}"
+
+    if config.send_bodies:
+        body_params = sl.BodyTrackingParameters()
+        body_params.enable_tracking = True
+        body_params.enable_body_fitting = True
+        body_params.body_format = config.body_format
+        body_params.detection_model = config.detection_model
+        body_params.max_range = config.max_range
+        # Body inference is synchronous with grab() in ZED SDK 4 and later:
+        # retrieve_bodies() waits for the model to finish the current frame,
+        # so the model's runtime caps the rate of the whole loop. Reduced
+        # precision (FP16) shortens that runtime for models that support it.
+        body_params.allow_reduced_precision_inference = (
+            config.allow_reduced_precision_inference
+        )
+        err = zed.enable_body_tracking(body_params)
+        if err != sl.ERROR_CODE.SUCCESS:
+            return f"body tracking: {err}"
     return None
 
 
@@ -607,36 +967,53 @@ def main():
     args = parse_arguments()
     state = StreamState(args.confidence, args.bypass, args.depth_min, args.depth_max)
 
+    try:
+        config = RigConfig(args.config)
+    except (OSError, ValueError) as error:
+        print(f"[ERROR] Cannot read the config file '{args.config}': {error}")
+        return 1
+
     zed = sl.Camera()
 
     init_params = sl.InitParameters()
-    init_params.camera_resolution = sl.RESOLUTION.HD1080
-    init_params.camera_fps = 30
-    init_params.depth_mode = sl.DEPTH_MODE.NEURAL
+    try:
+        source_text = apply_input(init_params, config)
+    except ValueError as error:
+        print(f"[ERROR] {error}")
+        return 1
+    init_params.camera_resolution = config.resolution
+    init_params.camera_fps = config.fps
+    init_params.depth_mode = config.depth_mode
+    init_params.grab_compute_capping_fps = config.grab_compute_capping_fps
 
-    # Explicitly set the coordinate unit to METER.
-    # The ZED SDK default is MILLIMETER. Without this line, sl.MEASURE.DEPTH
-    # returns values in the range 300-15000 (millimetres) instead of 0.3-15.0 (metres),
-    # which breaks the normalisation against the --depth-min and --depth-max range.
-    init_params.coordinate_units = sl.UNIT.METER
+    # Same unit and coordinate system as the former ZED_livelink_mono sender,
+    # so pose and body values are sent unchanged. The depth map is therefore
+    # in millimetres; the encoder range is converted once (see DepthEncoder).
+    coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP
+    coordinate_unit = sl.UNIT.MILLIMETER
+    init_params.coordinate_system = coordinate_system
+    init_params.coordinate_units = coordinate_unit
 
     err = zed.open(init_params)
     if err != sl.ERROR_CODE.SUCCESS:
-        print(f"[ERROR] Camera failed to open: {err}")
-        exit(1)
+        print(f"[ERROR] Camera failed to open ({source_text}): {err}")
+        return 1
 
-    # Enable network streaming so ZED_Livelink_mono can receive the ZED data stream.
-    # The receiving process computes its own depth for body tracking, so the
-    # confidence threshold set below affects only the NDI depth output.
-    stream_params = sl.StreamingParameters()
-    stream_params.codec = sl.STREAMING_CODEC.H265
-    stream_params.port = 30000
-    zed.enable_streaming(stream_params)
+    tracking_error = enable_tracking(zed, config)
+    if tracking_error is not None:
+        print(f"[ERROR] Failed to enable {tracking_error}")
+        zed.close()
+        return 1
+
+    serial_number = zed.get_camera_information().serial_number
+    livelink = LiveLinkSender(config, serial_number, coordinate_system, coordinate_unit)
 
     # Initialize the NDI environment
     if not ndi.initialize():
-        print("Cannot run NDI. Initialization failed.")
-        return 0
+        print("[ERROR] Cannot run NDI. Initialization failed.")
+        livelink.close()
+        zed.close()
+        return 1
 
     # Create the NDI sender
     ndi_send_create_desc = ndi.SendCreate()
@@ -646,13 +1023,19 @@ def main():
     ndi_sender = ndi.send_create(ndi_send_create_desc)
 
     print("\n=======================================================")
-    print(" [STREAM ACTIVE] Live Link Broadcast on 127.0.0.1:30000")
+    print(f" [CAMERA]      {source_text} | serial {serial_number}")
+    print(
+        f" [LIVELINK]    UDP {config.udp_ip}:{config.udp_port} | "
+        f"camera pose {'on' if config.send_camera_pose else 'off'} | "
+        f"bodies {'on' if config.send_bodies else 'off'}"
+    )
     print(" [NDI ACTIVE]  Depth texture broadcasting as 'ZED_Depth_Stream'")
+    print("               NDI timecode = ZED capture time (100 ns units)")
     print(
         " [PIPELINE]    Threaded: capture -> process -> send "
         f"({'asynchronous' if args.async_send else 'synchronous'} NDI send)"
     )
-    print(" Coordinate unit: METER")
+    print(" Coordinate system: RIGHT_HANDED_Y_UP | unit: MILLIMETER")
     print(
         f" Depth range: {state.depth_min_m} m (code 0) to {state.depth_max_m} m "
         f"(code {CODE_MAX_VALID})"
@@ -671,21 +1054,44 @@ def main():
     print("=======================================================\n")
 
     runtime = sl.RuntimeParameters()
+    # Body keypoints and other 3D measures are expressed in the world frame,
+    # as in ZED_livelink_mono. The depth map is unaffected by this setting.
+    runtime.measure3D_reference_frame = sl.REFERENCE_FRAME.WORLD
+
+    body_runtime = sl.BodyTrackingRuntimeParameters()
+    body_runtime.detection_confidence_threshold = config.detection_confidence
+    body_runtime.minimum_keypoints_threshold = config.minimum_keypoints_threshold
+    body_runtime.skeleton_smoothing = config.skeleton_smoothing
+    bodies = sl.Bodies() if config.send_bodies else None
+    pose = sl.Pose() if config.send_camera_pose else None
 
     # sl.MEASURE.DEPTH retrieves a per-pixel float32 buffer of actual depth values.
-    # With coordinate_units set to METER, values are in metres.
+    # With coordinate_units set to MILLIMETER, values are in millimetres.
     # Removed or invalid pixels (no stereo correspondence, or confidence above
     # the threshold) are set to NaN in this buffer.
     depth_measure = sl.Mat()
 
     pipeline = None
+    frame_id = 0
     try:
         # The first frame fixes the buffer size used by the pipeline pools.
-        shape = read_depth_shape(zed, runtime, depth_measure)
+        shape, first_depth = read_depth_shape(zed, runtime, depth_measure)
         if shape is None:
             print("[ERROR] The camera did not deliver a frame. Stopping.")
             return 1
         height, width = shape
+
+        # Depth must be a positive distance for the encoder. A negative median
+        # would mean the coordinate system changed the sign of the depth map.
+        median_depth = check_depth_sign(first_depth)
+        if median_depth is not None and median_depth < 0.0:
+            print(
+                f"[ERROR] Depth values are negative (median {median_depth:.0f} mm). "
+                "The encoder expects positive distances. Stopping."
+            )
+            return 1
+        if median_depth is not None:
+            print(f"[CHECK] First frame median depth: {median_depth / MM_PER_M:.2f} m")
 
         pipeline = Pipeline(state, height, width, ndi_sender, args.async_send)
         pipeline.start()
@@ -704,16 +1110,46 @@ def main():
             if zed.grab(runtime) != sl.ERROR_CODE.SUCCESS:
                 time.sleep(0.002)
                 continue
+            t_grab = time.perf_counter()
 
-            # Retrieve the raw float depth buffer in metres per pixel.
+            # Capture time of this frame, shared by the LiveLink packets and
+            # the NDI depth frame.
+            capture_ns = zed.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()
+
+            # Outputs are produced in order of priority, so that a slow stage
+            # never delays a more important one:
+            #   1. camera pose  - drives the virtual camera, most latency-critical
+            #   2. depth map    - occlusion
+            #   3. bodies       - retrieve_bodies() waits for the body model to
+            #                     finish this frame, which can take longer than
+            #                     one camera frame, so it runs last.
+            # Packet order does not matter to the Unreal Engine plugin.
+            if pose is not None:
+                zed.get_position(pose, sl.REFERENCE_FRAME.WORLD)
+            camera_packets = livelink.send_camera(frame_id, capture_ns, pose)
+            t_camera = time.perf_counter()
+
+            # Retrieve the raw float depth buffer in millimetres per pixel.
             zed.retrieve_measure(depth_measure, sl.MEASURE.DEPTH)
 
             # get_data() returns a numpy array of shape (H, W) with dtype float32.
             depth_float = depth_measure.get_data()
-            t_grab = time.perf_counter()
 
-            pipeline.submit(depth_float, t_grab)
+            pipeline.submit(depth_float, t_grab, capture_ns)
+            t_depth = time.perf_counter()
+
+            body_packets = 0
+            if bodies is not None:
+                zed.retrieve_bodies(bodies, body_runtime)
+                body_packets = livelink.send_body_packets(frame_id, bodies)
+            frame_id += 1
             t1 = time.perf_counter()
+            pipeline.stats.add_livelink(
+                (t_camera - t_grab) * 1000.0,
+                (t1 - t_depth) * 1000.0,
+                camera_packets,
+                body_packets,
+            )
             pipeline.stats.add_capture((t1 - t0) * 1000.0)
 
             elapsed = t1 - window_start
@@ -729,7 +1165,12 @@ def main():
             pipeline.shutdown()
         ndi.send_destroy(ndi_sender)
         ndi.destroy()
+        livelink.close()
+        if config.send_bodies:
+            zed.disable_body_tracking()
+        zed.disable_positional_tracking()
         zed.close()
+    return 0
 
 
 if __name__ == "__main__":
